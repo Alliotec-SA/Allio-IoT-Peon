@@ -263,6 +263,30 @@ void Diagnostics::loopTick(bool busy) {
   }
 }
 
+void Diagnostics::recordUplinkTiming(uint8_t port, uint32_t okMs, uint32_t doneMs, bool rxBeforeDone,
+                                     uint32_t postWaitBytes, bool rxInPostWait, uint32_t rxAfterDoneMs) {
+  _timingSamples++;
+  _timingLastOkMs = okMs;
+  _timingLastDoneMs = doneMs;
+  if (doneMs > _timingMaxDoneMs) {
+    _timingMaxDoneMs = doneMs;
+  }
+  if (rxBeforeDone) {
+    _timingRxBeforeDone++;
+  }
+  _timingPostWaitBytes += postWaitBytes;
+  if (rxInPostWait) {
+    _timingRxInPostWait++;
+    if (rxAfterDoneMs > _timingMaxRxAfterDoneMs) {
+      _timingMaxRxAfterDoneMs = rxAfterDoneMs;
+    }
+    // Rare and decisive: a downlink that only the fixed wait caught.
+    char detail[DIAGNOSTICS_DETAIL_LEN];
+    snprintf(detail, sizeof(detail), "port %u downlink %lums after TX_DONE", port, (unsigned long)rxAfterDoneMs);
+    addEvent(EV_LORA_DOWNLINK, detail);
+  }
+}
+
 void Diagnostics::recordTelemetryRejected(const char* dataRateResponse, uint8_t payloadBytes) {
   _telemetryRejected++;
   _rejectedPayloadBytes = payloadBytes;
@@ -727,6 +751,17 @@ void Diagnostics::handleRequest(AsyncWebServerRequest* request) {
     writeUplinkStats(lora, "other", _otherUplink);
   }
   lora[F("telemetry_rejected")] = _telemetryRejected;
+  if (_timingSamples > 0) {
+    JsonObject timing = lora.createNestedObject(F("uplink_timing"));
+    timing[F("n")] = _timingSamples;
+    timing[F("ok_ms")] = _timingLastOkMs;
+    timing[F("done_ms")] = _timingLastDoneMs;
+    timing[F("done_ms_max")] = _timingMaxDoneMs;
+    timing[F("rx_before_done")] = _timingRxBeforeDone;
+    timing[F("rx_in_post_wait")] = _timingRxInPostWait;
+    timing[F("post_wait_bytes")] = _timingPostWaitBytes;
+    timing[F("rx_after_done_ms_max")] = _timingMaxRxAfterDoneMs;
+  }
   if (_telemetryRejected > 0) {
     lora[F("rejected_data_rate")] = (char*)_rejectedDr;
     lora[F("rejected_payload_bytes")] = _rejectedPayloadBytes;

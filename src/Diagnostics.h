@@ -95,6 +95,10 @@ class Diagnostics {
   void loopTick(bool busy);
   /** Telemetry refused by a module that did answer: the data rate it was on and the frame size. */
   void recordTelemetryRejected(const char* dataRateResponse, uint8_t payloadBytes);
+  /** Phases of a confirmed-sent uplink, from AT+SEND: first OK, TX_DONE (or the confirmation),
+   *  and what arrived in the fixed receive wait that follows it. */
+  void recordUplinkTiming(uint8_t port, uint32_t okMs, uint32_t doneMs, bool rxBeforeDone, uint32_t postWaitBytes,
+                          bool rxInPostWait, uint32_t rxAfterDoneMs);
   void recordReadStart(const char* reason);
   void recordManualReadBlocked();
   /** @param periodMs/signalVoltage what the reading reports (0 on timeout).
@@ -260,6 +264,16 @@ class Diagnostics {
   uint32_t _minFreeHeap = 0;
   uint32_t _minMaxBlock = 0;
   bool _heapSampled = false;
+
+  // Uplink timing
+  uint32_t _timingSamples = 0;
+  uint32_t _timingLastOkMs = 0;
+  uint32_t _timingLastDoneMs = 0;
+  uint32_t _timingMaxDoneMs = 0;
+  uint32_t _timingRxBeforeDone = 0;
+  uint32_t _timingRxInPostWait = 0;
+  uint32_t _timingPostWaitBytes = 0;
+  uint32_t _timingMaxRxAfterDoneMs = 0;
 
   // Telemetry refused by the module
   uint32_t _telemetryRejected = 0;

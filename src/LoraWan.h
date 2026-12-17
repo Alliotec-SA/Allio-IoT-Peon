@@ -103,6 +103,10 @@ class LoraWan {
     String _lineBuffer;
     uint8_t _consecutiveNoResponse;
     uint32_t _uplinkOkCount;
+    /** Every byte read from the module and every +EVT:RX_ line, for uplink timing diagnostics. */
+    uint32_t _ingestedBytes = 0;
+    uint32_t _rxEvents = 0;
+    unsigned long _lastRxEventMs = 0;
 
     /** Tracks whether the module said anything back to the last command. */
     void noteResponse(size_t bytesReceived);

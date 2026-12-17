@@ -198,6 +198,16 @@ export interface Diagnostics {
     telemetry_rejected?: number;
     rejected_data_rate?: string;
     rejected_payload_bytes?: number;
+    uplink_timing?: {
+      n: number;
+      ok_ms: number;
+      done_ms: number;
+      done_ms_max: number;
+      rx_before_done: number;
+      rx_in_post_wait: number;
+      post_wait_bytes: number;
+      rx_after_done_ms_max: number;
+    };
     uplink_timeouts: number;
     join_attempts: number;
     join_failures: number;

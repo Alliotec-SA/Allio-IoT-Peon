@@ -1,6 +1,23 @@
 #include "LoraWan.h"
 #include "Diagnostics.h"
 
+/** True once a reply holds its closing line: "OK" on a line of its own, or an error line that
+ *  has ended. Values queried are decimal or hex, so they never contain "OK"; an event such as
+ *  "+EVT:SEND CONFIRMED OK" does not count because "OK" must start its line. */
+static bool hasFinalReply(const char *response) {
+  for (const char *ok = strstr(response, "OK"); ok; ok = strstr(ok + 2, "OK")) {
+    const bool startsLine = ok == response || ok[-1] == '\n';
+    if (startsLine && (ok[2] == '\r' || ok[2] == '\n')) {
+      return true;
+    }
+  }
+  const char *err = strstr(response, "AT_");
+  if (!err) {
+    err = strstr(response, "ERROR");
+  }
+  return err && strchr(err, '\n');
+}
+
 /** Port of an "AT+SEND=<port>:<payload>" command, for diagnostics only. */
 static uint8_t uplinkPort(const char *cmd) {
   const char *eq = strchr(cmd, '=');
@@ -64,6 +81,7 @@ void LoraWan::enqueueRxLine(const String &line) {
 }
 
 void LoraWan::ingestSerialByte(char c) {
+  _ingestedBytes++;
   if (c == '\r') {
     return;
   }
@@ -74,6 +92,8 @@ void LoraWan::ingestSerialByte(char c) {
         SerialDebug.print("LoRaWAN RX queued: ");
         SerialDebug.println(_lineBuffer);
         enqueueRxLine(_lineBuffer);
+        _rxEvents++;
+        _lastRxEventMs = millis();
       }
       _lineBuffer = "";
     }
@@ -200,6 +220,7 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
   size_t i = 0;
   unsigned long start = millis();
   bool success = false;
+  uint32_t okMs = 0;
 
   while (millis() - start < timeout && i < sizeof(response) - 1) {
     while (_serial->available() && i < sizeof(response) - 1) {
@@ -208,6 +229,9 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
       ingestSerialByte(c);
     }
     response[i] = '\0';
+    if (okMs == 0 && strstr(response, "OK")) {
+      okMs = millis() - start;
+    }
     if (strstr(response, expected)) {
       success = true;
       break;
@@ -237,10 +261,20 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
   // A module that did not answer at all never transmitted, so there is no receive window to wait
   // for: skipping it keeps a hung module from stalling the loop for nothing.
   if (i > 0) {
+    // Measured only: whether a downlink ever shows up after TX_DONE tells if this wait is needed.
+    const uint32_t doneMs = millis() - start;
+    const bool rxBeforeDone = strstr(response, "+EVT:RX_") != nullptr;
+    const uint32_t bytesBefore = _ingestedBytes;
+    const uint32_t rxBefore = _rxEvents;
     unsigned long postStart = millis();
     while (millis() - postStart < LORAWAN_POST_TX_RX_MS) {
       feedSerial();
       yield();
+    }
+    if (success) {
+      const bool rxInPostWait = _rxEvents != rxBefore;
+      diagnostics.recordUplinkTiming(uplinkPort(cmd), okMs, doneMs, rxBeforeDone, _ingestedBytes - bytesBefore,
+                                     rxInPostWait, rxInPostWait ? _lastRxEventMs - postStart : 0);
     }
   }
 
@@ -276,6 +310,12 @@ bool LoraWan::getResponse(const char *cmd, char *response, size_t maxLen, uint16
       char c = static_cast<char>(_serial->read());
       response[i++] = c;
       ingestSerialByte(c);
+    }
+    response[i] = '\0';
+    // Used to wait out the whole timeout even after the reply was complete: about 1 s per query,
+    // 12 s for a configuration check.
+    if (hasFinalReply(response)) {
+      break;
     }
   }
   response[i] = '\0';
