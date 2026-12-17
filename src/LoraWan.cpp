@@ -1,10 +1,51 @@
 #include "LoraWan.h"
+#include "Diagnostics.h"
+
+/** Port of an "AT+SEND=<port>:<payload>" command, for diagnostics only. */
+static uint8_t uplinkPort(const char *cmd) {
+  const char *eq = strchr(cmd, '=');
+  return eq ? static_cast<uint8_t>(atoi(eq + 1)) : 0;
+}
 
 LoraWan::LoraWan(HardwareSerial &serial) {
   _serial = &serial;
   _rxHandler = nullptr;
   _processingRx = false;
   _rxQueueCount = 0;
+  _consecutiveNoResponse = 0;
+  _uplinkOkCount = 0;
+}
+
+uint32_t LoraWan::uplinkOkCount() const {
+  return _uplinkOkCount;
+}
+
+void LoraWan::noteResponse(size_t bytesReceived) {
+  if (bytesReceived > 0) {
+    _consecutiveNoResponse = 0;
+  } else if (_consecutiveNoResponse < 255) {
+    _consecutiveNoResponse++;
+  }
+}
+
+bool LoraWan::isUnresponsive() const {
+  return _consecutiveNoResponse >= LORAWAN_NO_RESPONSE_THRESHOLD;
+}
+
+uint8_t LoraWan::consecutiveNoResponse() const {
+  return _consecutiveNoResponse;
+}
+
+void LoraWan::hardReset() {
+  pinMode(PIN_RAK_RESET, OUTPUT);
+  digitalWrite(PIN_RAK_RESET, LOW);
+  delay(100);
+  digitalWrite(PIN_RAK_RESET, HIGH);
+  _lineBuffer = "";
+}
+
+bool LoraWan::ping() {
+  return sendCommand("AT", "OK", 1000);
 }
 
 void LoraWan::setRxLineHandler(LoraWanRxLineHandler handler) {
@@ -129,8 +170,10 @@ bool LoraWan::sendCommand(const char *cmd, const char *expected, uint16_t timeou
       break;
     }
     if (strstr(response, "ERROR") || strstr(response, "AT_")) {
+      completeErrorLine(response, i, sizeof(response));
       SerialDebug.print("LoRaWAN command error response: ");
       SerialDebug.println(response);
+      noteResponse(i);
       drainPendingSerial();
       processRxQueue();
       return false;
@@ -140,6 +183,7 @@ bool LoraWan::sendCommand(const char *cmd, const char *expected, uint16_t timeou
     SerialDebug.print("LoRaWAN command timeout response: ");
     SerialDebug.println(response);
   }
+  noteResponse(i);
   drainPendingSerial();
   processRxQueue();
   return success;
@@ -169,8 +213,11 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
       break;
     }
     if (strstr(response, "ERROR") || strstr(response, "AT_")) {
+      completeErrorLine(response, i, sizeof(response));
       SerialDebug.print("LoRaWAN command error response: ");
       SerialDebug.println(response);
+      diagnostics.recordUplink(uplinkPort(cmd), false, false, response);
+      noteResponse(i);
       drainPendingSerial();
       processRxQueue();
       return false;
@@ -181,16 +228,42 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
     SerialDebug.print("LoRaWAN uplink timeout response: ");
     SerialDebug.println(response);
   }
+  diagnostics.recordUplink(uplinkPort(cmd), success, !success, response);
+  if (success) {
+    _uplinkOkCount++;
+  }
+  noteResponse(i);
 
-  unsigned long postStart = millis();
-  while (millis() - postStart < LORAWAN_POST_TX_RX_MS) {
-    feedSerial();
-    yield();
+  // A module that did not answer at all never transmitted, so there is no receive window to wait
+  // for: skipping it keeps a hung module from stalling the loop for nothing.
+  if (i > 0) {
+    unsigned long postStart = millis();
+    while (millis() - postStart < LORAWAN_POST_TX_RX_MS) {
+      feedSerial();
+      yield();
+    }
   }
 
   drainPendingSerial();
   processRxQueue();
   return success;
+}
+
+void LoraWan::completeErrorLine(char *response, size_t &length, size_t capacity) {
+  const char *err = strstr(response, "AT_");
+  if (!err) {
+    err = strstr(response, "ERROR");
+  }
+  const size_t from = err ? static_cast<size_t>(err - response) : 0;
+  const unsigned long start = millis();
+  while (!strchr(response + from, '\n') && length < capacity - 1 && millis() - start < LORAWAN_ERROR_LINE_MS) {
+    while (_serial->available() && length < capacity - 1) {
+      char c = static_cast<char>(_serial->read());
+      response[length++] = c;
+      ingestSerialByte(c);
+    }
+    response[length] = '\0';
+  }
 }
 
 bool LoraWan::getResponse(const char *cmd, char *response, size_t maxLen, uint16_t timeout) {
@@ -206,6 +279,7 @@ bool LoraWan::getResponse(const char *cmd, char *response, size_t maxLen, uint16
     }
   }
   response[i] = '\0';
+  noteResponse(i);
   drainPendingSerial();
   processRxQueue();
   return i > 0;

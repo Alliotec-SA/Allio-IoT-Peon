@@ -4,10 +4,25 @@
 #define LORAWAN_RESPONSE_BUFFER 128
 #define LORAWAN_POST_TX_RX_MS 2500
 #define LORAWAN_UPLINK_TIMEOUT_MS 5000
+/** Longest wait for the rest of an error line once "AT_"/"ERROR" showed up (a full line takes ~2 ms). */
+#define LORAWAN_ERROR_LINE_MS 100
 #define LORAWAN_RX_QUEUE_DEPTH 2
+/** Commands in a row that get no byte back before the module is treated as hung. One silent
+ *  command can be a glitch; three in a row (about 45 s of heartbeats) means it stopped answering. */
+#define LORAWAN_NO_RESPONSE_THRESHOLD 3
+/** First wait between recovery resets; doubles after each reset that does not bring the module
+ *  back, up to the maximum, so a module that stays dead does not stall the loop every minute. */
+#define LORAWAN_RECOVERY_BASE_INTERVAL_MS 60000UL
+#define LORAWAN_RECOVERY_MAX_INTERVAL_MS 900000UL
+/** Time the module needs after a hardware reset before it accepts AT commands. */
+#define LORAWAN_RESET_BOOT_MS 1500
+#define LORAWAN_PING_TRIES 3
 #define LORAWAN_MAX_RX_LINE_LEN 160
 #define LORAWAN_DOWNLOAD_LINK_COMMANDS_FPORT 1
+/** Telemetry up to 1.4.4: 13 bytes, more than US915 DR0 carries (11). Still decoded server side. */
 #define LORAWAN_TELEMETRY_FPORT 12
+/** Telemetry from 1.4.5: 11 bytes, fits DR0. The server picks the layout from this port. */
+#define LORAWAN_TELEMETRY_COMPACT_FPORT 13
 #define LORAWAN_UPLOAD_LINK_ACK_FPORT 222
 #define LORAWAN_MAX_CMDS 5
 #define LORAWAN_MAX_DATA_LEN 2
@@ -70,6 +85,31 @@
 #define I2C_CLOCK_HZ 400000UL
 #define SIGNAL_FACTOR 2801
 #define SIGNAL_TIMEOUT 6000
+/** Falling edges closer than this are counted as the same fence pulse (ringing, bounce). Real
+ *  energizers pulse about once a second, so 50 ms cannot merge two genuine pulses. */
+#define SIGNAL_ISR_MIN_PULSE_SPACING_US 50000UL
+/** Raw edges per attempt above which the diagnostic interrupt is switched off for the rest of the
+ *  attempt, so electrical noise cannot flood the CPU with interrupts. */
+#define SIGNAL_ISR_MAX_EDGES_PER_ATTEMPT 20000UL
+/** 1: the signal channel runs the ADS1115 in continuous mode during a reading, so the ADC
+ *  integrates the input without the blind time between single-shot conversions and each sample is
+ *  a single 2-byte I2C read. 0: previous single-shot sampling, kept to revert with a rebuild. */
+#define SIGNAL_ADC_CONTINUOUS 1
+/** Samples are ignored this long after switching to continuous mode, so the conversion register
+ *  cannot still hold a battery or panel reading (about two conversions at 860 SPS). */
+#define SIGNAL_ADC_SETTLE_US 2500UL
+/** Diagnostics: a pulse first noticed by the loop later than this after the interrupt saw it may
+ *  have had its ADC result overwritten (one conversion at 860 SPS is about 1.16 ms). */
+#define SIGNAL_LATE_PULSE_US 1200UL
+/** Diagnostics pulse train probe: how long it listens, how many pulses it keeps, and how long after
+ *  each pulse its own ADC peak is collected. */
+#define SIGNAL_PROBE_DURATION_MS 12000UL
+#define SIGNAL_PROBE_MAX_PULSES 12
+#define SIGNAL_PROBE_PEAK_WINDOW_US 40000UL
+/** Diagnostics: battery voltage below which the export shows a low-battery warning. */
+#define DIAGNOSTICS_LOW_BATTERY_V 11.5f
+/** First automatic reading after boot: late enough for the boot heartbeat and ACK to go out. */
+#define BOOT_READ_DELAY_MS 30000UL
 #define CHANNEL_SIGNAL 3
 #define CHANNEL_BATTERY 1
 #define CHANNEL_PANEL 2

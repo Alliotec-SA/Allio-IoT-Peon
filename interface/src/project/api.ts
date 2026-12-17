@@ -1,7 +1,7 @@
 import { AxiosPromise } from "axios";
 
 import { AXIOS } from "../api/endpoints";
-import { LightMqttSettings, LightState, DeviceSettings, DeviceLoRaWanSettings, DeviceInformation } from "./types";
+import { LightMqttSettings, LightState, DeviceSettings, DeviceLoRaWanSettings, DeviceInformation, Diagnostics, ServiceChallenge, ServiceUnlock } from "./types";
 
 export function readLightState(): AxiosPromise<LightState> {
   return AXIOS.get('/lightState');
@@ -43,3 +43,27 @@ export function updateDeviceInfo(deviceInfo: DeviceInformation): AxiosPromise<De
   return AXIOS.post('/deviceState', deviceInfo);
 }
 
+// Technician unlock for Diagnostics. Kept in sessionStorage so it ends with the browser tab.
+const SERVICE_TOKEN_KEY = 'service_token';
+
+export const getServiceToken = () => sessionStorage.getItem(SERVICE_TOKEN_KEY) || '';
+export const setServiceToken = (token: string) => sessionStorage.setItem(SERVICE_TOKEN_KEY, token);
+export const clearServiceToken = () => sessionStorage.removeItem(SERVICE_TOKEN_KEY);
+
+const serviceHeaders = () => ({ headers: { 'X-Service-Token': getServiceToken() } });
+
+export function readDiagnostics(): AxiosPromise<Diagnostics> {
+  return AXIOS.get('/diagnostics', serviceHeaders());
+}
+
+export function requestPulseProbe(): AxiosPromise<void> {
+  return AXIOS.post('/diagnostics/pulse-probe', undefined, serviceHeaders());
+}
+
+export function readServiceChallenge(key: number): AxiosPromise<ServiceChallenge> {
+  return AXIOS.get(`/service/challenge?key=${key}`);
+}
+
+export function unlockService(challenge: string, response: string): AxiosPromise<ServiceUnlock> {
+  return AXIOS.post('/service/unlock', { challenge, response });
+}

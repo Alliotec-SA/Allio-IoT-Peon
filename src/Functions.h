@@ -30,6 +30,11 @@ void sendLoRaWanCommandACK(uint8_t command, boolean executionCommandDone);
 void ackCommandOnActiveChannels(const String &httpAction, uint8_t loraCmd, boolean executionCommandDone, const String &httpResponse);
 /** @return true only if the module reported the uplink as sent, so the caller can retry. */
 bool sendLoRaWan(float battery_voltage, float battery_percentage, float panel_voltage, float pulse_voltage, unsigned long pulse_time, float battery_alliotec, uint8_t readSecuence);
+/** False when the module is not answering, so the caller skips the uplink instead of blocking on
+ *  it. Joins only in OTAA; ABP has nothing to join. */
+bool ensureLoRaWanReadyToSend();
+/** Hardware-resets the LoRaWAN module and restores its configuration. @return true if it answers. */
+bool recoverLoRaWanModule();
 uint16_t calcCRC(const uint8_t *buf, uint8_t len);
 void bytesToHexString(const uint8_t* data, size_t len, char* outHex, size_t outLen);
 void goToSleep(unsigned long t0);
@@ -37,6 +42,10 @@ void resetWifiSettings();
 void setupLoRaWan();
 void applyLoRaWanFlashConfig();
 bool syncLoRaWanFromFlash();
+/** Copies what the last syncLoRaWanFromFlash() found (first unreadable field, its reply, rewritten
+ *  parameters) and clears it for the next one. */
+void takeLoRaSyncReport(char *failedField, size_t fieldLen, char *failedResponse, size_t responseLen,
+                        char *mismatches, size_t mismatchesLen);
 struct ElectrifierAckContext {
   const char *httpAction;
   uint8_t loraCmd;

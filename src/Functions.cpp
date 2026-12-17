@@ -6,6 +6,7 @@
 #include <WiFiClientSecureBearSSL.h>
 #include <ESP8266HTTPClient.h>
 #include <DeviceStateService.h>
+#include "Diagnostics.h"
 
 extern Adafruit_ADS1115 ads;
 
@@ -128,6 +129,7 @@ void turnOnElectrifier(boolean state, boolean *isTurnedOn, DeviceStateService *d
     digitalWrite(PIN_TURN_ON_OFF_ELECTRIFIER, LOW);
     SerialDebug.println("Electrifier Turned OFF");
   }
+  diagnostics.recordElectrifier(state, ack != nullptr ? ack->httpAction : "boot sync");
 
   if (ack != nullptr) {
     ackCommandOnActiveChannels(
@@ -259,6 +261,9 @@ static bool parseAtIntValue(const char *response, int &out) {
   return true;
 }
 
+/** The value only: the module replies "AT+DEVADDR=260B1234\r\nOK\r\n", and reading past the end of
+ *  that line used to append "OK", so a hex field never matched flash and the whole configuration
+ *  was rewritten on every boot. */
 static String parseAtHexValue(const char *response) {
   if (response == nullptr || response[0] == '\0') {
     return "";
@@ -268,13 +273,26 @@ static String parseAtHexValue(const char *response) {
     p = strrchr(response, ':');
   }
   if (p == nullptr) {
-    return normalizeHexString(String(response));
+    p = response;
+    while (*p == '\r' || *p == '\n' || *p == ' ') {
+      p++;
+    }
+  } else {
+    p++;
   }
-  p++;
   while (*p == ' ') {
     p++;
   }
-  return normalizeHexString(String(p));
+  size_t len = 0;
+  while (p[len] != '\0' && p[len] != '\r' && p[len] != '\n') {
+    len++;
+  }
+  String line;
+  line.reserve(len);
+  for (size_t i = 0; i < len; i++) {
+    line += p[i];
+  }
+  return normalizeHexString(line);
 }
 
 static char parseAtClassValue(const char *response) {
@@ -306,11 +324,61 @@ static bool readRakDr(char *out, size_t len) { return lorawan.getDataRate(out, l
 static bool readRakCfm(char *out, size_t len) { return lorawan.getConfirmMode(out, len); }
 static bool readRakLpm(char *out, size_t len) { return lorawan.getLowPowerMode(out, len); }
 
+// Sync report, used by the post-reset verification. At boot and on settings changes the sync runs
+// exactly as before: s_syncAbortOnSilence is false there, so nothing is skipped.
+static bool s_syncAbortOnSilence = false;
+static bool s_syncAborted = false;
+static char s_syncFailedField[16] = {0};
+static char s_syncFailedResponse[40] = {0};
+static char s_syncMismatches[64] = {0};
+
+static void resetSyncReport(bool abortOnSilence) {
+  s_syncAbortOnSilence = abortOnSilence;
+  s_syncAborted = false;
+  s_syncFailedField[0] = '\0';
+  s_syncFailedResponse[0] = '\0';
+  s_syncMismatches[0] = '\0';
+}
+
+/** A read that got nothing back (or could not be parsed). The first one is kept for diagnostics;
+ *  a silent module stops the post-reset verification instead of timing out on every field. */
+void takeLoRaSyncReport(char *failedField, size_t fieldLen, char *failedResponse, size_t responseLen,
+                        char *mismatches, size_t mismatchesLen) {
+  snprintf(failedField, fieldLen, "%s", s_syncFailedField);
+  snprintf(failedResponse, responseLen, "%s", s_syncFailedResponse);
+  snprintf(mismatches, mismatchesLen, "%s", s_syncMismatches);
+  resetSyncReport(/*abortOnSilence=*/false);
+}
+
+static void noteSyncReadFailure(const char *name, const char *response) {
+  if (s_syncFailedField[0] == '\0') {
+    strncpy(s_syncFailedField, name, sizeof(s_syncFailedField) - 1);
+    strncpy(s_syncFailedResponse, response[0] != '\0' ? response : "(no response)", sizeof(s_syncFailedResponse) - 1);
+  }
+  if (s_syncAbortOnSilence && response[0] == '\0') {
+    s_syncAborted = true;
+  }
+}
+
+static void noteSyncMismatch(const char *name) {
+  const size_t used = strlen(s_syncMismatches);
+  if (used + strlen(name) + 2 < sizeof(s_syncMismatches)) {
+    if (used > 0) {
+      strcat(s_syncMismatches, ",");
+    }
+    strcat(s_syncMismatches, name);
+  }
+}
+
 static bool compareIntField(const char *name, int expected, bool (*getter)(char *, size_t), bool &mismatch, bool joinCritical) {
+  if (s_syncAborted) {
+    return false;
+  }
   char response[LORAWAN_RESPONSE_BUFFER] = {0};
   if (!getter(response, sizeof(response))) {
     SerialDebug.print("LoRaWAN sync: failed to read ");
     SerialDebug.println(name);
+    noteSyncReadFailure(name, response);
     mismatch = true;
     return joinCritical;
   }
@@ -318,10 +386,12 @@ static bool compareIntField(const char *name, int expected, bool (*getter)(char 
   if (!parseAtIntValue(response, actual)) {
     SerialDebug.print("LoRaWAN sync: failed to parse ");
     SerialDebug.println(name);
+    noteSyncReadFailure(name, response);
     mismatch = true;
     return joinCritical;
   }
   if (actual != expected) {
+    noteSyncMismatch(name);
     SerialDebug.print("LoRaWAN sync mismatch ");
     SerialDebug.print(name);
     SerialDebug.print(": expected=");
@@ -335,18 +405,20 @@ static bool compareIntField(const char *name, int expected, bool (*getter)(char 
 }
 
 static bool compareHexField(const char *name, const String &expected, bool (*getter)(char *, size_t), bool &mismatch, bool joinCritical) {
-  if (expected.length() == 0) {
+  if (expected.length() == 0 || s_syncAborted) {
     return false;
   }
   char response[LORAWAN_RESPONSE_BUFFER] = {0};
   if (!getter(response, sizeof(response))) {
     SerialDebug.print("LoRaWAN sync: failed to read ");
     SerialDebug.println(name);
+    noteSyncReadFailure(name, response);
     mismatch = true;
     return joinCritical;
   }
   String actual = parseAtHexValue(response);
   if (actual != normalizeHexString(expected)) {
+    noteSyncMismatch(name);
     SerialDebug.print("LoRaWAN sync mismatch ");
     SerialDebug.print(name);
     SerialDebug.print(": expected=");
@@ -360,15 +432,20 @@ static bool compareHexField(const char *name, const String &expected, bool (*get
 }
 
 static bool compareClassField(const char *name, char expected, bool (*getter)(char *, size_t), bool &mismatch) {
+  if (s_syncAborted) {
+    return false;
+  }
   char response[LORAWAN_RESPONSE_BUFFER] = {0};
   if (!getter(response, sizeof(response))) {
     SerialDebug.print("LoRaWAN sync: failed to read ");
     SerialDebug.println(name);
+    noteSyncReadFailure(name, response);
     mismatch = true;
     return false;
   }
   char actual = parseAtClassValue(response);
   if (actual != expected) {
+    noteSyncMismatch(name);
     SerialDebug.print("LoRaWAN sync mismatch ");
     SerialDebug.print(name);
     SerialDebug.print(": expected=");
@@ -451,16 +528,18 @@ bool syncLoRaWanFromFlash() {
     requiresJoin = true;
   }
 
-  if (loraWanBandUsesChannelMask(band)) {
+  if (loraWanBandUsesChannelMask(band) && !s_syncAborted) {
     const String expectedMask = subBandToChannelMaskHex(deviceLoRaWanSettingsService.getSubBand());
     char response[LORAWAN_RESPONSE_BUFFER] = {0};
     if (!readRakMask(response, sizeof(response))) {
       SerialDebug.println("LoRaWAN sync: failed to read MASK");
+      noteSyncReadFailure("MASK", response);
       mismatch = true;
       requiresJoin = true;
     } else {
       const String actualMask = normalizeMaskHex(parseAtHexValue(response));
       if (actualMask != expectedMask) {
+        noteSyncMismatch("MASK");
         SerialDebug.print("LoRaWAN sync mismatch MASK: expected=");
         SerialDebug.print(expectedMask);
         SerialDebug.print(" actual=");
@@ -509,6 +588,13 @@ bool syncLoRaWanFromFlash() {
   compareIntField("CFM", deviceLoRaWanSettingsService.getConfirmMode() ? 1 : 0, readRakCfm, mismatch, false);
   compareIntField("LPM", 0, readRakLpm, mismatch, false);
 
+  if (s_syncAborted) {
+    // Post-reset verification only: the module went silent, so writing the whole configuration
+    // would just time out on every command. The next recovery verifies again.
+    SerialDebug.println("LoRaWAN sync: module went silent, verification stopped");
+    return false;
+  }
+
   if (mismatch) {
     SerialDebug.println("LoRaWAN sync: applying flash configuration to module");
     applyLoRaWanFlashConfig();
@@ -518,7 +604,7 @@ bool syncLoRaWanFromFlash() {
 
   if (deviceLoRaWanSettingsService.isEnabled() && useOtaa && (requiresJoin || !lorawan.isJoined())) {
     SerialDebug.println("LoRaWAN sync: joining network (OTAA)");
-    lorawan.join();
+    diagnostics.recordJoin(lorawan.join());
   }
 
   return true;
@@ -604,6 +690,7 @@ void sendJsonPost(String host, String path, String token, String devEUI, float b
 bool sendHttpPostJson(String tag,String host, String path, String token, String devEUI, String json) {
   if (WiFi.status() != WL_CONNECTED) {
     SerialDebug.println("❌ ERROR: Not connected to WiFi.");
+    diagnostics.recordHttpPost(tag.c_str(), DIAG_HTTP_NO_WIFI);
     return false;
   }
 
@@ -637,6 +724,7 @@ bool sendHttpPostJson(String tag,String host, String path, String token, String 
     }
 
     SerialDebug.println("===================================");
+    diagnostics.recordHttpPost(tag.c_str(), DIAG_HTTP_BEGIN_FAILED);
     return false;
   }
 
@@ -669,6 +757,7 @@ bool sendHttpPostJson(String tag,String host, String path, String token, String 
   SerialDebug.println(json);
   https.end();
   SerialDebug.println("===============================");
+  diagnostics.recordHttpPost(tag.c_str(), httpCode);
   return httpCode == 200;
 }
 
@@ -715,6 +804,7 @@ bool getCommandsByHTTP(String host, String path, String token, String devEUI, vo
 
   if (WiFi.status() != WL_CONNECTED) {
     SerialDebug.println("❌ ERROR: Not connected to WiFi.");
+    diagnostics.recordHttpCommandsPoll(DIAG_HTTP_NO_WIFI);
     return false;
   }
 
@@ -730,12 +820,14 @@ bool getCommandsByHTTP(String host, String path, String token, String devEUI, vo
 
   if (!https.begin(*client, url)) {
     SerialDebug.println("❌ ERROR: HTTPS connection failed (begin).");
+    diagnostics.recordHttpCommandsPoll(DIAG_HTTP_BEGIN_FAILED);
     return false;
   }
 
   https.addHeader("Authorization", "Bearer " + token);
 
   int httpCode = https.GET();
+  diagnostics.recordHttpCommandsPoll(httpCode);
 
   if (httpCode == 200) {
     String payload = https.getString();
@@ -781,6 +873,59 @@ bool getCommandsByHTTP(String host, String path, String token, String devEUI, vo
   }
 }
 
+/** Sends are always attempted, even when the module looks silent: in class A every uplink (the
+ *  heartbeat included) opens the receive windows that downlink commands need, and a failed attempt
+ *  is exactly what tells the loop the module must be reset. */
+bool ensureLoRaWanReadyToSend() {
+  // ABP sessions are active as soon as the keys are set: there is nothing to join, and AT+JOIN
+  // would only block waiting for an event that never comes.
+  if (!deviceLoRaWanSettingsService.shouldUseOtaa()) {
+    return true;
+  }
+  if (lorawan.isJoined()) {
+    return true;
+  }
+  diagnostics.recordJoin(lorawan.join());
+  // Still attempt the uplink when the join reported failure, as before: the module rejects it with
+  // its own error if it really is not joined, and that response is what diagnostics record.
+  return true;
+}
+
+/** Only called once the module has given no byte back to LORAWAN_NO_RESPONSE_THRESHOLD commands in
+ *  a row. Resets it, requires a real OK, clears low-power mode first (a sleeping module loses the
+ *  first command after waking), then verifies every parameter against flash and rewrites only what
+ *  differs. Returns true only if the whole verification completed. */
+bool recoverLoRaWanModule() {
+  SerialDebug.println("LoRaWAN module not responding, resetting it");
+  lorawan.hardReset();
+  delay(LORAWAN_RESET_BOOT_MS);
+  bool alive = false;
+  for (uint8_t i = 0; i < LORAWAN_PING_TRIES && !alive; i++) {
+    alive = lorawan.ping();
+  }
+  if (!alive) {
+    SerialDebug.println("LoRaWAN module still not responding after reset");
+    diagnostics.recordLoRaModuleReset(false, false, "AT", "(no OK)", "");
+    return false;
+  }
+
+  lorawan.enableATMode();
+  lorawan.setLowPowerMode(false);
+  if (lorawan.consecutiveNoResponse() > 0) {
+    SerialDebug.println("LoRaWAN module went silent after ATM/LPM");
+    diagnostics.recordLoRaModuleReset(true, false, "ATM/LPM", "(no response)", "");
+    return false;
+  }
+
+  resetSyncReport(/*abortOnSilence=*/true);
+  const bool verified = syncLoRaWanFromFlash();
+  diagnostics.recordLoRaModuleReset(true, verified && !s_syncAborted, s_syncFailedField, s_syncFailedResponse,
+                                    s_syncMismatches);
+  resetSyncReport(/*abortOnSilence=*/false);
+  SerialDebug.println(verified ? "LoRaWAN module verified after reset" : "LoRaWAN module not verified after reset");
+  return verified;
+}
+
 void sendLoRaWanCommandACK(uint8_t command, boolean executionCommandDone){
   uint8_t data[6];
   data[0] = LORAWAN_TX_ACK_VERSION; 
@@ -792,8 +937,9 @@ void sendLoRaWanCommandACK(uint8_t command, boolean executionCommandDone){
   data[5] = (crc >> 8) & 0xFF;
   char hexPayload[13]; // 6 bytes * 2 hex chars + null terminator
   bytesToHexString(data, sizeof(data), hexPayload, sizeof(hexPayload));
-  if(!lorawan.isJoined()){
-      lorawan.join();
+  if(!ensureLoRaWanReadyToSend()){
+      SerialDebug.println("LoRaWAN Command ACK skipped: module not responding");
+      return;
   }
   bool sentState = lorawan.send(LORAWAN_UPLOAD_LINK_ACK_FPORT, hexPayload, false);
   SerialDebug.print("LoRaWAN Command ACK send state: ");
@@ -801,8 +947,19 @@ void sendLoRaWanCommandACK(uint8_t command, boolean executionCommandDone){
   SerialDebug.print(hexPayload);
 }
 
+/** Compact telemetry frame, sent on LORAWAN_TELEMETRY_COMPACT_FPORT. 11 bytes so it fits US915
+ *  DR0, where the module refused the former 13-byte frame with AT_PARAM_ERROR:
+ *    [0]     sensor port, always 0x00 (the server resolves the board's PEON_V1 sensor from it)
+ *    [1-2]   pulse period, ms
+ *    [3-4]   bit 15: electrifier on; bits 0-14: pulse voltage, V
+ *    [5]     panel voltage x10   [6] battery voltage x10   [7] own battery voltage x10
+ *    [8]     read sequence
+ *    [9-10]  CRC-16/MODBUS over bytes 0-8, low byte first
+ *  The battery percentage is no longer sent: the decoder derives it from the battery voltage
+ *  with the same curve (battery_percentage is kept in the signature for the HTTP path). */
 bool sendLoRaWan(float battery_voltage, float battery_percentage, float panel_voltage, float pulse_voltage, unsigned long pulse_time, float battery_alliotec, uint8_t readSecuence){
-  uint8_t data[13];
+  (void)battery_percentage;
+  uint8_t data[11];
   uint16_t value;
 
   data[0] = 0x00; // Sensor port
@@ -812,28 +969,42 @@ bool sendLoRaWan(float battery_voltage, float battery_percentage, float panel_vo
   data[1] = (value >> 8) & 0xFF;
   data[2] = value & 0xFF;
 
-  // Bytes 3-4: pulse_voltage (16 bits)
-  value = (uint16_t)(pulse_voltage); // Mejor precisión si multiplicas por 100
+  // Bytes 3-4: electrifier state in bit 15, pulse voltage in bits 0-14 (the ADC tops out near
+  // 17.2 kV, so the clamp never bites on real readings).
+  value = (uint16_t)pulse_voltage;
+  if (value > 0x7FFF) {
+    value = 0x7FFF;
+  }
+  if (deviceStateService.isElectrifierTurnedOn()) {
+    value |= 0x8000;
+  }
   data[3] = (value >> 8) & 0xFF;
   data[4] = value & 0xFF;
 
   data[5] = (uint8_t)(panel_voltage * 10.0);
   data[6] = (uint8_t)(battery_voltage * 10.0);
   data[7] = (uint8_t)(battery_alliotec * 10.0);
-  data[8] = (uint8_t)battery_percentage;
-  data[9] = deviceStateService.isElectrifierTurnedOn() ? 0x01 : 0x00;
-  data[10] = readSecuence;
+  data[8] = readSecuence;
 
-  uint16_t crc = calcCRC(data, 11);
-  data[11] = crc & 0xFF;
-  data[12] = (crc >> 8) & 0xFF;
+  uint16_t crc = calcCRC(data, 9);
+  data[9] = crc & 0xFF;
+  data[10] = (crc >> 8) & 0xFF;
 
-  char hexPayload[27]; // 13 bytes * 2 hex chars + null terminator
+  char hexPayload[sizeof(data) * 2 + 1];
   bytesToHexString(data, sizeof(data), hexPayload, sizeof(hexPayload));
-  if(!lorawan.isJoined()){
-      lorawan.join();
+  if(!ensureLoRaWanReadyToSend()){
+      SerialDebug.println("LoRaWAN send skipped: module not responding");
+      return false;
   }
-  bool sentState = lorawan.send(LORAWAN_TELEMETRY_FPORT, hexPayload, false);
+  bool sentState = lorawan.send(LORAWAN_TELEMETRY_COMPACT_FPORT, hexPayload, false);
+  if (!sentState && lorawan.consecutiveNoResponse() == 0) {
+    // The module answered but refused the frame. With ADR on, the network can move it to a data
+    // rate whose maximum payload is shorter than this frame (11 bytes at US915 DR0), so record the
+    // rate it is on. One ~1 s query, only after a refused telemetry uplink.
+    char dataRate[LORAWAN_RESPONSE_BUFFER] = {0};
+    lorawan.getDataRate(dataRate, sizeof(dataRate));
+    diagnostics.recordTelemetryRejected(dataRate, sizeof(data));
+  }
   SerialDebug.print("LoRaWAN send state: ");
   SerialDebug.println(sentState ? "SUCCESS" : "FAILURE");
   SerialDebug.print(hexPayload);
@@ -1141,6 +1312,7 @@ void processReceivedLoRaWanCommand(const String &lineIn){
   SerialDebug.print(", TYPE: "); SerialDebug.print(type);
   SerialDebug.print(", FPORT: "); SerialDebug.print(fport);
   SerialDebug.print(", PAYLOAD_HEX: "); SerialDebug.println(payloadHex);
+  diagnostics.recordDownlink(static_cast<uint8_t>(fport), rssi, snr, payloadHex.c_str());
 
   if(fport == LORAWAN_DOWNLOAD_LINK_COMMANDS_FPORT){
     SerialDebug.println("Processing Commands from LoRaWAN");

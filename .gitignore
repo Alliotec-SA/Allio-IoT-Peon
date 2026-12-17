@@ -9,3 +9,4 @@ compile_commands.json
 /interface/node_modules
 /interface/.eslintcache
 .vscode
+/service_secrets.ini

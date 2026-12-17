@@ -54,6 +54,18 @@ class LoraWan {
     bool setAdr(bool enabled);
     bool setConfirmMode(bool enabled);
 
+    // Salud del módulo
+    /** Pulses the hardware reset line. The caller must wait for the module to boot. */
+    void hardReset();
+    /** Sends a bare "AT"; true if the module answered OK. */
+    bool ping();
+    /** True once LORAWAN_NO_RESPONSE_THRESHOLD commands in a row got no byte back at all: the
+     *  module is hung or its UART is dead, as opposed to busy or rejecting (which still answer). */
+    bool isUnresponsive() const;
+    uint8_t consecutiveNoResponse() const;
+    /** Uplinks the module confirmed (TX_DONE / OK) since boot. */
+    uint32_t uplinkOkCount() const;
+
     // Envío y recepción
     bool sendHeartbeat();
     bool send(uint8_t port, const char *hexPayload, bool confirmed = false);
@@ -89,6 +101,14 @@ class LoraWan {
     uint8_t _rxQueueCount;
     String _rxQueue[LORAWAN_RX_QUEUE_DEPTH];
     String _lineBuffer;
+    uint8_t _consecutiveNoResponse;
+    uint32_t _uplinkOkCount;
+
+    /** Tracks whether the module said anything back to the last command. */
+    void noteResponse(size_t bytesReceived);
+    /** "AT_" is matched before the rest of the error arrives: reads on to the end of that line
+     *  (bounded by LORAWAN_ERROR_LINE_MS) so diagnostics see which error it was. */
+    void completeErrorLine(char *response, size_t &length, size_t capacity);
 
     bool sendCommand(const char *cmd);
     bool sendCommand(const char *cmd, const char *expected);

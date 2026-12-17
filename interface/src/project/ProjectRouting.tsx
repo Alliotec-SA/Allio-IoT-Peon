@@ -3,6 +3,7 @@ import { Navigate, Routes, Route } from 'react-router-dom';
 
 import Home from './Home';
 import DeviceCommunicationSettings from './DeviceCommunicationSettings';
+import DiagnosticsPage from './DiagnosticsPage';
 
 const ProjectRouting: FC = () => {
   return (
@@ -16,6 +17,7 @@ const ProjectRouting: FC = () => {
       }
       <Route path="home/*" element={<Home />} />
       <Route path="deviceCommunicationSettings/*" element={<DeviceCommunicationSettings />} />
+      <Route path="diagnostics/*" element={<DiagnosticsPage />} />
     </Routes>
   );
 };

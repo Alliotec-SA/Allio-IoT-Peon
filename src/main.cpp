@@ -9,6 +9,8 @@
 #include "LoraWan.h"
 #include "ReadSecuenceService.h"
 #include "SoftTimer.h"
+#include "Diagnostics.h"
+#include "ServiceAccess.h"
 
 
 
@@ -28,6 +30,7 @@ LastResult lastResult;
 
 unsigned long t0 = 0;
 unsigned long tlastAnalyzerRun = 0;
+bool bootReadPending = true;
 bool hasGotValue = false; 
 uint8_t readingTries = 0;
 bool loraSent = false;
@@ -45,6 +48,19 @@ SoftTimer timerLoraWanHeartbeat(LORAWAN_HEART_BEAT_INTERVAL_FOR_CLASS_C_IN_SECON
 
 RTCData rtcData;
 LoraWan lorawan(Serial);
+bool loraRecoveryAttempted = false;
+unsigned long tLastLoraRecovery = 0;
+uint8_t loraRecoveryFailures = 0;
+uint32_t uplinkOkAtLastRecovery = 0;
+
+/** Backoff between module resets: doubles after every reset that leaves the module silent. */
+static unsigned long loraRecoveryIntervalMs() {
+  unsigned long interval = LORAWAN_RECOVERY_BASE_INTERVAL_MS;
+  for (uint8_t i = 0; i < loraRecoveryFailures && interval < LORAWAN_RECOVERY_MAX_INTERVAL_MS; i++) {
+    interval *= 2;
+  }
+  return interval < LORAWAN_RECOVERY_MAX_INTERVAL_MS ? interval : LORAWAN_RECOVERY_MAX_INTERVAL_MS;
+}
 
 /** Starts a fresh read cycle, abandoning anything the previous one left pending. A new reading
  *  supersedes the old one, so holding on to a reading nobody managed to transmit only risks
@@ -53,6 +69,7 @@ LoraWan lorawan(Serial);
 static void beginReadCycle(const char* reason) {
   SerialDebug.print("Start read cycle: ");
   SerialDebug.println(reason);
+  diagnostics.recordReadStart(reason);
   readingTries = 0;
   hasGotValue = false;
   loraSent = false;
@@ -60,7 +77,57 @@ static void beginReadCycle(const char* reason) {
   analyzer.start();
 }
 
+/** Snapshot of the live cycle for GET /rest/diagnostics. Only reads globals the loop owns; on the
+ *  ESP8266 the web server callbacks never run concurrently with loop(), so no locking is needed. */
+static void reportCycleState(JsonObject& cycle, JsonObject& config) {
+  const unsigned long now = millis();
+  cycle[F("analyzer_running")] = analyzer.isAnalyzerRunning();
+  cycle[F("reading_tries")] = readingTries;
+  cycle[F("has_value")] = hasGotValue;
+  cycle[F("lora_sent")] = loraSent;
+  cycle[F("http_sent")] = jsonSent;
+  cycle[F("read_secuence")] = lastResult.readSecuence;
+  cycle[F("read_secuence_counter")] = readSecuenceService.get();
+  cycle[F("electrifier_on")] = isElectrifierTurnedOn;
+  // Cached from the last reading: the HTTP handler never touches the ADC.
+  if (lastResult.lastChecked > 0) {
+    cycle[F("battery_v")] = lastResult.batteryVoltage;
+    cycle[F("battery_percent")] = lastResult.batteryPercent;
+    cycle[F("solar_v")] = lastResult.solarVoltage;
+    cycle[F("own_battery_v")] = lastResult.battery;
+    cycle[F("battery_low")] = lastResult.batteryVoltage < DIAGNOSTICS_LOW_BATTERY_V;
+    cycle[F("voltages_age_s")] = (now - lastResult.lastChecked) / 1000;
+  }
+  cycle[F("lora_no_response_streak")] = lorawan.consecutiveNoResponse();
+  cycle[F("lora_unresponsive")] = lorawan.isUnresponsive();
+  if (lorawan.isUnresponsive() && loraRecoveryAttempted) {
+    const unsigned long sinceRecovery = now - tLastLoraRecovery;
+    const unsigned long interval = loraRecoveryIntervalMs();
+    cycle[F("lora_next_reset_in_s")] = sinceRecovery >= interval ? 0 : (interval - sinceRecovery) / 1000;
+  }
+  if (hasGotValue) {
+    cycle[F("send_cycle_age_s")] = (now - tSendCycleStart) / 1000;
+  }
+  const unsigned long sinceLastRun = now - tlastAnalyzerRun;
+  cycle[F("next_interval_read_in_s")] = sinceLastRun >= runAnalyzerIntervalMs ? 0 : (runAnalyzerIntervalMs - sinceLastRun) / 1000;
+
+  config[F("lorawan_enabled")] = deviceLoRaWanSettingsService.isEnabled();
+  config[F("http_enabled")] = deviceSettingsService.isEnabled();
+  config[F("ultra_energy_saving")] = deviceStateService.isUltraEnergySavingMode();
+  config[F("lorawan_class")] = deviceLoRaWanSettingsService.getClassMode();
+  config[F("lorawan_band")] = deviceLoRaWanSettingsService.getBand();
+  config[F("lorawan_sub_band")] = deviceLoRaWanSettingsService.getSubBand();
+  config[F("lorawan_otaa")] = deviceLoRaWanSettingsService.shouldUseOtaa();
+  config[F("lorawan_adr")] = deviceLoRaWanSettingsService.getAdr();
+  // Configured value, not the module's current one: querying the module from here could collide
+  // with an uplink in flight on the same UART.
+  config[F("lorawan_data_rate_configured")] = deviceLoRaWanSettingsService.getDataRate();
+  config[F("lorawan_confirm_mode")] = deviceLoRaWanSettingsService.getConfirmMode();
+}
+
 void setup() {
+  // Before anything else: read what the previous boot left in RTC memory, then start this one's trail.
+  diagnostics.captureBootTrail();
   //Wake Up Settings
   pinMode(PIN_DRST, OUTPUT);
   digitalWrite(PIN_DRST, LOW);
@@ -93,6 +160,7 @@ void setup() {
   #endif
 
   SerialDebug.println("Sending initial AT commands to wake up  LoRaWAN module from invalid state if necessary");
+  diagnostics.opBegin(Diagnostics::OP_SETUP_RAK_WAKE);
   pinMode(PIN_RAK_RESET, OUTPUT);
   digitalWrite(PIN_RAK_RESET, LOW);
   delay(100);
@@ -102,6 +170,7 @@ void setup() {
   // Once we get a response, we can break the loop and continue with the setup
   uint8_t atCommandTries = 0;
   bool atCommandSuccess = false;
+  int atFirstByte = -1;
   while(atCommandTries < 5 && !atCommandSuccess) {
     Serial.println("AT");
         
@@ -116,7 +185,8 @@ void setup() {
 
     if(Serial.available()) {
       SerialDebug.print("Received response: ");
-      SerialDebug.println(Serial.read());
+      atFirstByte = Serial.read();
+      SerialDebug.println(atFirstByte);
       atCommandSuccess = true;
     }
   }
@@ -132,10 +202,18 @@ void setup() {
   }
 
   SerialDebug.flush();
+  diagnostics.opEnd();
 
 
   // start the framework and demo project
+  diagnostics.opBegin(Diagnostics::OP_SETUP_FRAMEWORK);
   esp8266React.begin();
+  serviceAccess.begin(&server, esp8266React.getSecurityManager());
+  diagnostics.begin(&server, esp8266React.getSecurityManager());
+  diagnostics.setCycleReporter(reportCycleState);
+  diagnostics.setBusyCheck([]() { return analyzer.isAnalyzerRunning(); });
+  diagnostics.recordBoot(ESP.getResetReason().c_str());
+  diagnostics.recordBootRak(atCommandTries, atCommandSuccess, atFirstByte);
   
 
   // load the initial light settings
@@ -146,6 +224,7 @@ void setup() {
   deviceLoRaWanSettingsService.begin();
   deviceStateService.begin();
   readSecuenceService.begin(esp8266React.getFS());
+  diagnostics.opEnd();
 
   // Set base for ultra energy saving mode
   
@@ -168,6 +247,7 @@ void setup() {
   //end base ultra energy saving mode
 
   // Sync pin/state on boot without ACK (no command origin)
+  diagnostics.opBegin(Diagnostics::OP_SETUP_OUTPUTS);
   isElectrifierTurnedOn = deviceStateService.isElectrifierTurnedOn();
   turnOnElectrifier(isElectrifierTurnedOn, &isElectrifierTurnedOn, &deviceStateService, nullptr);
 
@@ -175,47 +255,71 @@ void setup() {
   server.begin();
 
   delay(200);
+  diagnostics.opEnd();
 
 
   // Sample as fast as the parts allow: the firmware detects the signal peak by taking the maximum
   // over samples, with no hardware peak hold, so the odds of landing inside a pulse scale directly
   // with the sampling rate. 860SPS is noisier per sample than 475SPS, but at this divider ratio
   // that noise is under 0.1% of the measured value.
-  if (!ads.begin()) {
+  diagnostics.opBegin(Diagnostics::OP_SETUP_ADC);
+  const bool adsOk = ads.begin();
+  if (!adsOk) {
     SerialDebug.println("ADS1115 not responding on I2C");
   }
+  diagnostics.recordBootAdc(adsOk);
   ads.setDataRate(RATE_ADS1115_860SPS);
   Wire.setClock(I2C_CLOCK_HZ);
   
   analyzer.begin();
+  diagnostics.opEnd();
   t0 = millis();
-  tlastAnalyzerRun = t0;
+  // Backdate so the first interval reading (and its send) happens BOOT_READ_DELAY_MS after boot,
+  // once the boot heartbeat and ACK are out, instead of a whole interval later. Later readings
+  // follow every runAnalyzerIntervalMs counted from that one.
+  tlastAnalyzerRun = t0 - runAnalyzerIntervalMs + BOOT_READ_DELAY_MS;
   // Backdate so the first manual read after boot is never rejected by the rate limit.
   tLastManualRead = t0 - MANUAL_READ_MIN_INTERVAL_MS;
   hasGotValue = false; 
   readingTries = 0;
   loraSent = false;
   jsonSent = false;
+  diagnostics.opBegin(Diagnostics::OP_SETUP_LORA_SYNC);
   lorawan.enableATMode();
   lorawan.setRxLineHandler(processReceivedLoRaWanCommand);
   lorawan.setLowPowerMode(false);
-  syncLoRaWanFromFlash();
+  const bool bootSyncOk = syncLoRaWanFromFlash();
+  {
+    char failedField[16];
+    char failedResponse[40];
+    char mismatches[64];
+    takeLoRaSyncReport(failedField, sizeof(failedField), failedResponse, sizeof(failedResponse), mismatches,
+                       sizeof(mismatches));
+    diagnostics.recordBootLoRaSync(bootSyncOk, failedField, failedResponse, mismatches);
+  }
+  diagnostics.opEnd();
   deviceLoRaWanSettingsService.hasNewData(); // FS load marks isNewData; boot sync already done
 
   timerRequestCommandsHTTP.start();
   timerLoraWanHeartbeat.start();
   timerLoraWanHeartbeat.setInterval(deviceLoRaWanSettingsService.getClassMode() == "C" ? LORAWAN_HEART_BEAT_INTERVAL_FOR_CLASS_C_IN_SECONDS * 1000 : LORAWAN_HEART_BEAT_INTERVAL_FOR_CLASS_A_IN_SECONDS * 1000);
   if (deviceLoRaWanSettingsService.isEnabled()) {
-    lorawan.sendHeartbeat();
+    diagnostics.opBegin(Diagnostics::OP_SETUP_HEARTBEAT);
+    diagnostics.recordBootHeartbeat(lorawan.sendHeartbeat() ? 1 : 0);
+    diagnostics.opEnd();
   }
+  diagnostics.recordSetupDone();
 }
 
 void loop() {
+  diagnostics.loopTick(analyzer.isAnalyzerRunning());
   esp8266React.loop();
   if(deviceLoRaWanSettingsService.hasNewData()){
     SerialDebug.println("LoRaWAN settings changed, syncing module");
+    diagnostics.opBegin(Diagnostics::OP_SETTINGS_SYNC);
     timerLoraWanHeartbeat.setInterval(deviceLoRaWanSettingsService.getClassMode() == "C" ? LORAWAN_HEART_BEAT_INTERVAL_FOR_CLASS_C_IN_SECONDS * 1000 : LORAWAN_HEART_BEAT_INTERVAL_FOR_CLASS_A_IN_SECONDS * 1000);
     syncLoRaWanFromFlash();
+    diagnostics.opEnd();
   }
 
   if (deviceStateService.consumeElectrifierAckPending() ||
@@ -226,20 +330,59 @@ void loop() {
         on ? LORAWAN_COMMANDS_TURN_ON_ELECTRIFIER : LORAWAN_COMMANDS_TURN_OFF_ELECTRIFIER,
         true,
         on ? "ON" : "OFF"};
+    diagnostics.opBegin(Diagnostics::OP_ELECTRIFIER);
     turnOnElectrifier(on, &isElectrifierTurnedOn, &deviceStateService, &ack);
+    diagnostics.opEnd();
   }
 
   analyzer.update();
   deviceStateService.updateIsRunningAnalyzingProcess(analyzer.isAnalyzerRunning());
+
+  // Diagnostics pulse train probe: starts only while no reading runs and none is waiting to be
+  // handled; any real reading aborts it (CycleAnalyzer::start), so it never delays business logic.
+  if (analyzer.consumeProbeDone()) {
+    diagnostics.recordPulseProbe(analyzer.getProbeResult());
+  }
+  if (!analyzer.isAnalyzerRunning() && !analyzer.isProbeRunning() && !analyzer.isReady() &&
+      diagnostics.consumePulseProbeRequest()) {
+    analyzer.startProbe(SIGNAL_PROBE_DURATION_MS);
+    diagnostics.setPulseProbeRunning(true);
+  }
+
+  // A hung module never comes back on its own; before this it stayed silent until someone
+  // restarted the board. Reset it from here, between measurements, with a growing backoff so a
+  // module that stays dead does not stall the loop over and over.
+  // Only a confirmed uplink proves the module is healthy again: a reset that verifies fine but is
+  // followed by silence must not restart the cycle at the base interval.
+  if (loraRecoveryFailures > 0 && lorawan.uplinkOkCount() != uplinkOkAtLastRecovery) {
+    loraRecoveryFailures = 0;
+  }
+  if(!analyzer.isAnalyzerRunning() && deviceLoRaWanSettingsService.isEnabled() && lorawan.isUnresponsive() &&
+     (!loraRecoveryAttempted || (millis() - tLastLoraRecovery) >= loraRecoveryIntervalMs())){
+    loraRecoveryAttempted = true;
+    diagnostics.opBegin(Diagnostics::OP_LORA_RECOVERY);
+    recoverLoRaWanModule();
+    diagnostics.opEnd();
+    tLastLoraRecovery = millis();
+    uplinkOkAtLastRecovery = lorawan.uplinkOkCount();
+    if(loraRecoveryFailures < 255){
+      loraRecoveryFailures++;
+    }
+  }
+
   if(!analyzer.isAnalyzerRunning() && !deviceStateService.isUltraEnergySavingMode() && deviceLoRaWanSettingsService.isEnabled() && timerLoraWanHeartbeat.elapsed()){
     SerialDebug.println("Sending LoRaWAN Heartbeat");
+    diagnostics.opBegin(Diagnostics::OP_HEARTBEAT);
     lorawan.sendHeartbeat();
+    diagnostics.opEnd();
     timerLoraWanHeartbeat.reset();
   }
 
   if(!analyzer.isAnalyzerRunning() && deviceSettingsService.isEnabled() && timerRequestCommandsHTTP.elapsed()){
     SerialDebug.println("Requesting commands over HTTP");
+    diagnostics.opBegin(Diagnostics::OP_HTTP_COMMANDS);
     requestCommandsOverHTTP();
+    diagnostics.opEnd();
     timerRequestCommandsHTTP.reset();
   }
 
@@ -255,6 +398,7 @@ void loop() {
   if(deviceStateService.startAnalyzingProcess()){
     if((millis() - tLastManualRead) < MANUAL_READ_MIN_INTERVAL_MS){
       SerialDebug.println("Manual read blocked: cooldown active");
+      diagnostics.recordManualReadBlocked();
     }else{
       tLastManualRead = millis();
       beginReadCycle("manual/remote request");
@@ -265,7 +409,8 @@ void loop() {
   if(!deviceStateService.isUltraEnergySavingMode()){
     if(!analyzer.isAnalyzerRunning() && (millis() - tlastAnalyzerRun) >= runAnalyzerIntervalMs){
       tlastAnalyzerRun = millis();
-      beginReadCycle("interval");
+      beginReadCycle(bootReadPending ? "boot" : "interval");
+      bootReadPending = false;
     }else if(!analyzer.isAnalyzerRunning() && !analyzer.isReady() && readingTries > 0 && readingTries < READING_TRIES && !hasGotValue){
       // Retry a timed-out read within the same cycle, same as ultra energy saving mode does below
       SerialDebug.println("Retrying signal read after timeout");
@@ -280,10 +425,12 @@ void loop() {
     SerialDebug.println("Anlyzer is Ready ");
     readingTries++;
     auto result = analyzer.getResult();
+    diagnostics.opBegin(Diagnostics::OP_READ_VOLTAGES);
     lastResult.batteryVoltage = getBatteryVoltage();
     lastResult.batteryPercent = getBatteryPercent(lastResult.batteryVoltage);
     lastResult.solarVoltage = getSolarPannelVoltage();
     lastResult.battery = getOwnBatteryVoltage();
+    diagnostics.opEnd();
     lastResult.ready = result.ready;
     lastResult.timeout = result.timeout;
     lastResult.lastChecked = millis();
@@ -298,7 +445,8 @@ void loop() {
       tLoraLastAttempt = tSendCycleStart - SEND_RETRY_INTERVAL_MS;
       tJsonLastAttempt = tLoraLastAttempt;
     }
-    deviceStateService.updateLastValue(lastResult);
+    // updateLastValue moved below: it ran before signalPeriod/signalVoltage were filled in, so the
+    // web UI showed the previous reading's values (0 after boot or after a timeout).
 
 
     #ifndef DEBUG_SENT_DATA_EVEN_IF_TIMEOUT
@@ -331,6 +479,9 @@ void loop() {
       
     lastResult.signalPeriod = !result.timeout ? result.periodMs : 0;
     lastResult.signalVoltage = !result.timeout ? (int) getSignalVp(result.vMax) : 0;
+    diagnostics.recordReadAttempt(result, readingTries, lastResult.signalPeriod, lastResult.signalVoltage,
+                                  getSignalVp(result.vMax));
+    deviceStateService.updateLastValue(lastResult);
 
 
     SerialDebug.print("Read secuence: "); SerialDebug.println(lastResult.readSecuence);
@@ -353,7 +504,9 @@ void loop() {
     }else if((millis() - tLoraLastAttempt) >= SEND_RETRY_INTERVAL_MS){
       tLoraLastAttempt = millis();
       SerialDebug.println("Sending By LoRa");
+      diagnostics.opBegin(Diagnostics::OP_LORA_SEND);
       loraSent = sendLoRaWan(lastResult.batteryVoltage, lastResult.batteryPercent, lastResult.solarVoltage, lastResult.signalVoltage, lastResult.signalPeriod, lastResult.battery, lastResult.readSecuence);
+      diagnostics.opEnd();
       if(!loraSent){
         SerialDebug.println("LoRa send failed, will retry");
       }
@@ -366,7 +519,9 @@ void loop() {
     }else if(WiFi.isConnected() && (millis() - tJsonLastAttempt) >= SEND_RETRY_INTERVAL_MS){
       tJsonLastAttempt = millis();
       SerialDebug.println("Sending By Wifi");
+      diagnostics.opBegin(Diagnostics::OP_HTTP_SEND);
       jsonSent = sendDeviceDataByHttp(deviceSettingsService.getServer(), deviceSettingsService.getPath(), deviceSettingsService.getToken(), deviceSettingsService.getDevEUI(), lastResult.batteryVoltage, lastResult.batteryPercent, lastResult.solarVoltage, lastResult.signalVoltage, lastResult.signalPeriod, lastResult.battery, lastResult.readSecuence, isElectrifierTurnedOn);
+      diagnostics.opEnd();
       if(!jsonSent){
         SerialDebug.println("HTTP send failed, will retry");
       }
@@ -378,9 +533,11 @@ void loop() {
   if(hasGotValue && (!loraSent || !jsonSent) && (millis() - tSendCycleStart) >= SEND_GIVE_UP_MS){
     if(!loraSent){
       SerialDebug.println("Giving up LoRa send for this reading");
+      diagnostics.recordLoRaGiveUp();
     }
     if(!jsonSent){
       SerialDebug.println("Giving up HTTP send for this reading");
+      diagnostics.recordHttpGiveUp();
     }
     loraSent = true;
     jsonSent = true;
@@ -393,6 +550,7 @@ void loop() {
       readingTries = 0; // reset tries for next cycle
       hasGotValue = false; // reset value for next cycle
       SerialDebug.println("Cycle completed, reset state for next cycle");
+      diagnostics.recordCycleDone();
   }
 
   
@@ -406,10 +564,14 @@ void loop() {
     bool wasRunningAnalizer = analyzer.isAnalyzerRunning();
     if (wasRunningAnalizer) {
       analyzer.cancel();
+      diagnostics.recordAnalyzerSerialCancel();
       SerialDebug.println("Analyzer stopped to process LoRaWAN command");
     }
 
-    if (lorawan.poll()) {
+    diagnostics.opBegin(Diagnostics::OP_LORA_RX);
+    const bool hadRx = lorawan.poll();
+    diagnostics.opEnd();
+    if (hadRx) {
       SerialDebug.println("LoRaWAN downlink processed");
     }
 
