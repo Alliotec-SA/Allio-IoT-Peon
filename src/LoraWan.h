@@ -89,6 +89,8 @@ class LoraWan {
     bool getBand(char *out, size_t len);
     bool getChannelMask(char *out, size_t len);
     bool getDataRate(char *out, size_t len);
+    /** Raw reply to AT+VER=?, e.g. "AT+VER=RUI_4.1.0_RAK3172-E" followed by OK. */
+    bool getVersion(char *out, size_t len);
     bool getRx2Dr(char *out, size_t len);
     bool getRx2Freq(char *out, size_t len);
     bool getAdr(char *out, size_t len);
@@ -121,6 +123,11 @@ class LoraWan {
     bool getResponse(const char *cmd, char *response, size_t maxLen, uint16_t timeout = 1000);
     void flushInput();
     void drainPendingSerial();
+    /** "AT" until the module answers OK, up to LORAWAN_HANDSHAKE_TRIES; records the outcome. */
+    bool handshake();
+    /** Handshake (except for "AT" itself), then sends cmd. */
+    void writeCommand(const char *cmd);
+    bool _lastUplinkNotFound = false;
     void feedSerial();
     void ingestSerialByte(char c);
     void enqueueRxLine(const String &line);

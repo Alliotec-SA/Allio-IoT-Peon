@@ -895,6 +895,30 @@ bool ensureLoRaWanReadyToSend() {
  *  a row. Resets it, requires a real OK, clears low-power mode first (a sleeping module loses the
  *  first command after waking), then verifies every parameter against flash and rewrites only what
  *  differs. Returns true only if the whole verification completed. */
+void captureLoRaModuleVersion() {
+  char response[LORAWAN_RESPONSE_BUFFER] = {0};
+  if (!lorawan.getVersion(response, sizeof(response))) {
+    return;
+  }
+  // RUI3 answers "AT+VER=<version>"; anything else is kept as its first line, so an older,
+  // non-RUI3 firmware still shows what it said.
+  const char *value = strstr(response, "AT+VER=");
+  value = value ? value + 7 : response;
+  while (*value == '\r' || *value == '\n') {
+    value++;
+  }
+  char version[32];
+  size_t n = 0;
+  while (value[n] && value[n] != '\r' && value[n] != '\n' && n < sizeof(version) - 1) {
+    version[n] = value[n];
+    n++;
+  }
+  version[n] = '\0';
+  if (n > 0) {
+    diagnostics.setLoRaModuleVersion(version);
+  }
+}
+
 bool recoverLoRaWanModule() {
   SerialDebug.println("LoRaWAN module not responding, resetting it");
   lorawan.hardReset();
@@ -916,6 +940,7 @@ bool recoverLoRaWanModule() {
     diagnostics.recordLoRaModuleReset(true, false, "ATM/LPM", "(no response)", "");
     return false;
   }
+  captureLoRaModuleVersion();
 
   resetSyncReport(/*abortOnSilence=*/true);
   const bool verified = syncLoRaWanFromFlash();

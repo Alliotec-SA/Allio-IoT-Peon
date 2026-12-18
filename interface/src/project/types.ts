@@ -216,10 +216,14 @@ export interface Diagnostics {
       rx_after_done_ms_max: number;
     };
     uplink_timeouts: number;
+    handshakes?: number;
+    handshake_retries?: number;
+    handshake_failures?: number;
     join_attempts: number;
     join_failures: number;
     last_join_ok?: boolean;
     give_ups: number;
+    module_version?: string;
     module_resets?: number;
     module_reset_failures?: number;
     last_module_reset_at_s?: number;

@@ -6,6 +6,8 @@
 #define LORAWAN_UPLINK_TIMEOUT_MS 5000
 /** Longest wait for the rest of an error line once "AT_"/"ERROR" showed up (a full line takes ~2 ms). */
 #define LORAWAN_ERROR_LINE_MS 100
+#define LORAWAN_HANDSHAKE_TRIES 2
+#define LORAWAN_HANDSHAKE_MS 300
 #define LORAWAN_RX_QUEUE_DEPTH 2
 /** Commands in a row that get no byte back before the module is treated as hung. One silent
  *  command can be a glitch; three in a row (about 45 s of heartbeats) means it stopped answering. */

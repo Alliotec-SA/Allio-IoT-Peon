@@ -315,6 +315,7 @@ void setup() {
   lorawan.enableATMode();
   lorawan.setRxLineHandler(processReceivedLoRaWanCommand);
   lorawan.setLowPowerMode(false);
+  captureLoRaModuleVersion();
   const bool bootSyncOk = syncLoRaWanFromFlash();
   {
     char failedField[16];

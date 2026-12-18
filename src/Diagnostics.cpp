@@ -543,6 +543,19 @@ void Diagnostics::recordCycleDone() {
   addEvent(EV_CYCLE_DONE, "");
 }
 
+void Diagnostics::recordHandshake(uint8_t retries, bool ok) {
+  _handshakes++;
+  _handshakeRetries += retries;
+  if (!ok) {
+    _handshakeFailures++;
+  }
+}
+
+void Diagnostics::setLoRaModuleVersion(const char* version) {
+  strncpy(_moduleVersion, version, sizeof(_moduleVersion) - 1);
+  _moduleVersion[sizeof(_moduleVersion) - 1] = '\0';
+}
+
 void Diagnostics::recordLoRaModuleReset(bool responding,
                                        bool verified,
                                        const char* failedStep,
@@ -842,6 +855,9 @@ void Diagnostics::handleRequest(AsyncWebServerRequest* request) {
   }
 
   JsonObject lora = root.createNestedObject(F("lorawan"));
+  if (_moduleVersion[0]) {
+    lora[F("module_version")] = (char*)_moduleVersion;
+  }
   writeUplinkStats(lora, "telemetry", _telemetry);
   writeUplinkStats(lora, "heartbeat", _heartbeat);
   writeUplinkStats(lora, "ack", _ack);
@@ -865,6 +881,9 @@ void Diagnostics::handleRequest(AsyncWebServerRequest* request) {
     lora[F("rejected_payload_bytes")] = _rejectedPayloadBytes;
   }
   lora[F("uplink_timeouts")] = _uplinkTimeouts;
+  lora[F("handshakes")] = _handshakes;
+  lora[F("handshake_retries")] = _handshakeRetries;
+  lora[F("handshake_failures")] = _handshakeFailures;
   lora[F("join_attempts")] = _joinAttempts;
   lora[F("join_failures")] = _joinFailures;
   if (_hasLastJoin) {

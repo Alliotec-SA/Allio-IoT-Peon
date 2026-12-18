@@ -126,6 +126,10 @@ class Diagnostics {
   void recordLoRaModuleReset(bool responding, bool verified, const char* failedStep, const char* failedResponse,
                              const char* mismatches);
   void recordDownlink(uint8_t port, int rssi, int snr, const char* payloadHex);
+  /** @param retries handshakes that got no OK before one did (or all tries when ok is false). */
+  void recordHandshake(uint8_t retries, bool ok);
+  /** Firmware version the LoRaWAN module reported (AT+VER=?). */
+  void setLoRaModuleVersion(const char* version);
   /** @param origin the command that caused it, or "boot sync". */
   void recordElectrifier(bool on, const char* origin);
   /** True once per POST /rest/diagnostics/pulse-probe; the loop decides when it may start. */
@@ -201,6 +205,10 @@ class Diagnostics {
   bool _lastJoinOk = false;
   uint32_t _loraGiveUps = 0;
   uint32_t _moduleResets = 0;
+  char _moduleVersion[32] = {0};
+  uint32_t _handshakes = 0;
+  uint32_t _handshakeRetries = 0;
+  uint32_t _handshakeFailures = 0;
   uint32_t _moduleResetFailures = 0;
   uint32_t _lastModuleResetS = 0;
   bool _lastResetResponding = false;

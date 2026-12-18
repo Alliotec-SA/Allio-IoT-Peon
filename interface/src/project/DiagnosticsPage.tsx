@@ -452,6 +452,7 @@ const DiagnosticsPage: FC = () => {
             <Typography variant="subtitle1" mt={2}>LoRaWAN</Typography>
             <KeyValueTable rows={[
               ...uplinkRows('Telemetry', data.lorawan.telemetry, now),
+              { label: 'Module firmware', value: data.lorawan.module_version ?? '-' },
               ...uplinkRows('Heartbeat', data.lorawan.heartbeat, now),
               ...uplinkRows('Command ACK', data.lorawan.ack, now),
               { label: 'Telemetry refused by module', value: data.lorawan.telemetry_rejected ?? '-' },
@@ -460,6 +461,7 @@ const DiagnosticsPage: FC = () => {
               { label: 'Downlinks before TX_DONE / in the 2.5 s wait after it', value: data.lorawan.uplink_timing ? `${data.lorawan.uplink_timing.rx_before_done} / ${data.lorawan.uplink_timing.rx_in_post_wait}` : '-' },
               { label: 'Bytes received during the wait after TX_DONE', value: data.lorawan.uplink_timing ? `${data.lorawan.uplink_timing.post_wait_bytes}${data.lorawan.uplink_timing.rx_in_post_wait ? `, latest downlink ${data.lorawan.uplink_timing.rx_after_done_ms_max} ms after TX_DONE` : ''}` : '-' },
               { label: 'Uplink timeouts', value: data.lorawan.uplink_timeouts },
+              { label: 'AT handshakes / retried / failed', value: data.lorawan.handshakes === undefined ? '-' : `${data.lorawan.handshakes} / ${data.lorawan.handshake_retries} / ${data.lorawan.handshake_failures}` },
               { label: 'Join attempts / failures', value: `${data.lorawan.join_attempts} / ${data.lorawan.join_failures}` },
               { label: 'Last join', value: data.lorawan.last_join_ok === undefined ? '-' : data.lorawan.last_join_ok ? 'OK' : 'FAILED' },
               { label: 'Readings abandoned', value: data.lorawan.give_ups },

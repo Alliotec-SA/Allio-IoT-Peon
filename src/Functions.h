@@ -35,6 +35,8 @@ bool sendLoRaWan(float battery_voltage, float battery_percentage, float panel_vo
 bool ensureLoRaWanReadyToSend();
 /** Hardware-resets the LoRaWAN module and restores its configuration. @return true if it answers. */
 bool recoverLoRaWanModule();
+/** Reads the module firmware version (AT+VER=?) into the diagnostics. */
+void captureLoRaModuleVersion();
 uint16_t calcCRC(const uint8_t *buf, uint8_t len);
 void bytesToHexString(const uint8_t* data, size_t len, char* outHex, size_t outLen);
 void goToSleep(unsigned long t0);

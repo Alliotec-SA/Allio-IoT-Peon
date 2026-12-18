@@ -88,7 +88,12 @@ void LoraWan::ingestSerialByte(char c) {
   if (c == '\n') {
     if (_lineBuffer.length() > 0) {
       _lineBuffer.trim();
-      if (_lineBuffer.startsWith("+EVT:RX_")) {
+      // Matched anywhere in the line, not only at its start: a reply that arrived without its own
+      // line ending would otherwise hide the event. RUI3 prints the event in several writes and
+      // was reported (4.2.4) to drop its leading '+', so it is matched without it and restored.
+      const int rxAt = _lineBuffer.indexOf("EVT:RX_");
+      if (rxAt >= 0) {
+        _lineBuffer = "+" + _lineBuffer.substring(rxAt);
         SerialDebug.print("LoRaWAN RX queued: ");
         SerialDebug.println(_lineBuffer);
         enqueueRxLine(_lineBuffer);
@@ -112,6 +117,48 @@ void LoraWan::feedSerial() {
 
 void LoraWan::drainPendingSerial() {
   feedSerial();
+}
+
+bool LoraWan::handshake() {
+  char reply[48];
+  for (uint8_t attempt = 0; attempt < LORAWAN_HANDSHAKE_TRIES; attempt++) {
+    drainPendingSerial();
+    _serial->println("AT");
+    size_t n = 0;
+    reply[0] = '\0';
+    const unsigned long start = millis();
+    while (millis() - start < LORAWAN_HANDSHAKE_MS) {
+      while (_serial->available()) {
+        const char c = static_cast<char>(_serial->read());
+        ingestSerialByte(c);
+        if (n < sizeof(reply) - 1) {
+          reply[n++] = c;
+          reply[n] = '\0';
+        }
+      }
+      if (hasFinalReply(reply)) {
+        break;
+      }
+      yield();
+    }
+    if (strstr(reply, "OK")) {
+      diagnostics.recordHandshake(attempt, true);
+      return true;
+    }
+  }
+  diagnostics.recordHandshake(LORAWAN_HANDSHAKE_TRIES, false);
+  return false;
+}
+
+void LoraWan::writeCommand(const char *cmd) {
+  // RUI3 4.0.6 was seen dropping the start of the first command after an uplink: the module went
+  // silent (the line no longer began with "AT") or answered AT_COMMAND_NOT_FOUND. A plain "AT"
+  // answered with OK first means the module is awake and its parser is at the start of a line.
+  if (strcmp(cmd, "AT") != 0) {
+    handshake();
+  }
+  drainPendingSerial();
+  _serial->println(cmd);
 }
 
 void LoraWan::processRxQueue() {
@@ -172,8 +219,7 @@ bool LoraWan::sendCommand(const char *cmd, const char *expected) {
 bool LoraWan::sendCommand(const char *cmd, const char *expected, uint16_t timeout) {
   SerialDebug.print("LoRaWAN send command: ");
   SerialDebug.println(cmd);
-  drainPendingSerial();
-  _serial->println(cmd);
+  writeCommand(cmd);
   char response[LORAWAN_RESPONSE_BUFFER] = {0};
   size_t i = 0;
   unsigned long start = millis();
@@ -212,8 +258,7 @@ bool LoraWan::sendCommand(const char *cmd, const char *expected, uint16_t timeou
 bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
   SerialDebug.print("LoRaWAN send command: ");
   SerialDebug.println(cmd);
-  drainPendingSerial();
-  _serial->println(cmd);
+  writeCommand(cmd);
 
   const char *expected = confirmed ? "+EVT:SEND CONFIRMED OK" : "+EVT:TX_DONE";
   char response[LORAWAN_RESPONSE_BUFFER] = {0};
@@ -240,6 +285,7 @@ bool LoraWan::sendUplink(const char *cmd, bool confirmed, uint16_t timeout) {
       completeErrorLine(response, i, sizeof(response));
       SerialDebug.print("LoRaWAN command error response: ");
       SerialDebug.println(response);
+      _lastUplinkNotFound = strstr(response, "AT_COMMAND_NOT_FOUND") != nullptr;
       diagnostics.recordUplink(uplinkPort(cmd), false, false, response);
       noteResponse(i);
       drainPendingSerial();
@@ -301,8 +347,7 @@ void LoraWan::completeErrorLine(char *response, size_t &length, size_t capacity)
 }
 
 bool LoraWan::getResponse(const char *cmd, char *response, size_t maxLen, uint16_t timeout) {
-  drainPendingSerial();
-  _serial->println(cmd);
+  writeCommand(cmd);
   size_t i = 0;
   unsigned long start = millis();
   while (millis() - start < timeout && i < maxLen - 1) {
@@ -469,7 +514,16 @@ bool LoraWan::sendHeartbeat() {
 bool LoraWan::send(uint8_t port, const char *hexPayload, bool confirmed) {
   char sendCmd[256];
   snprintf(sendCmd, sizeof(sendCmd), "AT+SEND=%d:%s", port, hexPayload);
-  return sendUplink(sendCmd, confirmed, LORAWAN_UPLINK_TIMEOUT_MS);
+  _lastUplinkNotFound = false;
+  if (sendUplink(sendCmd, confirmed, LORAWAN_UPLINK_TIMEOUT_MS)) {
+    return true;
+  }
+  // The module did not read the command as written (see writeCommand): nothing was sent, so
+  // sending it again cannot duplicate the uplink.
+  if (_lastUplinkNotFound) {
+    return sendUplink(sendCmd, confirmed, LORAWAN_UPLINK_TIMEOUT_MS);
+  }
+  return false;
 }
 
 int LoraWan::getLastConfirmStatus() {
@@ -501,6 +555,7 @@ bool LoraWan::getClassMode(char *out, size_t len)     { return getResponse("AT+C
 bool LoraWan::getBand(char *out, size_t len)        { return getResponse("AT+BAND=?", out, len); }
 bool LoraWan::getChannelMask(char *out, size_t len)   { return getResponse("AT+MASK=?", out, len); }
 bool LoraWan::getDataRate(char *out, size_t len)      { return getResponse("AT+DR=?", out, len); }
+bool LoraWan::getVersion(char *out, size_t len)       { return getResponse("AT+VER=?", out, len); }
 bool LoraWan::getRx2Dr(char *out, size_t len)         { return getResponse("AT+RX2DR=?", out, len); }
 bool LoraWan::getRx2Freq(char *out, size_t len)       { return getResponse("AT+RX2FQ=?", out, len); }
 bool LoraWan::getAdr(char *out, size_t len)           { return getResponse("AT+ADR=?", out, len); }
