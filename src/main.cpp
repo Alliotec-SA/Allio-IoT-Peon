@@ -8,6 +8,7 @@
 #include "CycleAnalyzer.h"
 #include "LoraWan.h"
 #include <UploadFirmwareService.h>
+#include "UpdateMode.h"
 #include "ReadSecuenceService.h"
 #include "SoftTimer.h"
 #include "Diagnostics.h"
@@ -126,6 +127,23 @@ static void reportCycleState(JsonObject& cycle, JsonObject& config) {
   config[F("lorawan_confirm_mode")] = deviceLoRaWanSettingsService.getConfirmMode();
 }
 
+static void onFirmwareUpload(FirmwareUploadEvent event, uint32_t received, uint32_t expected, uint8_t error) {
+  diagnostics.recordFirmwareUpload(static_cast<uint8_t>(event), received, expected, error);
+}
+
+/** Update mode boot (see UpdateMode.h): the web framework and the electrifier output, nothing else. */
+static void setupUpdateMode() {
+  SerialDebug.println("Update mode: web framework only");
+  esp8266React.begin();
+  // A restart must never change the fence: restore the output to its saved state, as a normal boot does.
+  deviceStateService.begin();
+  isElectrifierTurnedOn = deviceStateService.isElectrifierTurnedOn();
+  turnOnElectrifier(isElectrifierTurnedOn, &isElectrifierTurnedOn, &deviceStateService, nullptr);
+  updateMode.begin(&server, esp8266React.getSecurityManager(), true);
+  UploadFirmwareService::setObserver(onFirmwareUpload);
+  server.begin();
+}
+
 void setup() {
   // Before anything else: read what the previous boot left in RTC memory, then start this one's trail.
   diagnostics.captureBootTrail();
@@ -159,6 +177,11 @@ void setup() {
     SerialDebug.print("Device Manufacturer: ");
     SerialDebug.println(FACTORY_DEVICE_MANUFACTURER);
   #endif
+
+  if (updateMode.consumeRequest()) {
+    setupUpdateMode();
+    return;
+  }
 
   SerialDebug.println("Sending initial AT commands to wake up  LoRaWAN module from invalid state if necessary");
   diagnostics.opBegin(Diagnostics::OP_SETUP_RAK_WAKE);
@@ -214,9 +237,8 @@ void setup() {
   diagnostics.setCycleReporter(reportCycleState);
   // While a firmware upload runs the report is refused too: it needs about 9 KB of RAM at once.
   diagnostics.setBusyCheck([]() { return analyzer.isAnalyzerRunning() || UploadFirmwareService::uploadInProgress(); });
-  UploadFirmwareService::setObserver([](FirmwareUploadEvent event, uint32_t received, uint32_t expected, uint8_t error) {
-    diagnostics.recordFirmwareUpload(static_cast<uint8_t>(event), received, expected, error);
-  });
+  UploadFirmwareService::setObserver(onFirmwareUpload);
+  updateMode.begin(&server, esp8266React.getSecurityManager(), false);
   diagnostics.recordBoot(ESP.getResetReason().c_str());
   diagnostics.recordBootRak(atCommandTries, atCommandSuccess, atFirstByte);
   
@@ -317,6 +339,11 @@ void setup() {
 }
 
 void loop() {
+  if (updateMode.isActive()) {
+    esp8266React.loop();
+    updateMode.loop();
+    return;
+  }
   diagnostics.loopTick(analyzer.isAnalyzerRunning());
   esp8266React.loop();
 

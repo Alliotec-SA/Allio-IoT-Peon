@@ -26,3 +26,20 @@ export function updateOTASettings(otaSettings: OTASettings): AxiosPromise<OTASet
 export const uploadFirmware = (file: File, config?: FileUploadConfig): AxiosPromise<void> => (
   uploadFile('/uploadFirmware', file, config)
 );
+
+export interface UpdateModeStatus {
+  active: boolean;
+  remaining_s?: number;
+}
+
+export function readUpdateMode(timeout?: number): AxiosPromise<UpdateModeStatus> {
+  return AXIOS.get('/updateMode', { timeout });
+}
+
+export function enterUpdateMode(): AxiosPromise<void> {
+  return AXIOS.post('/updateMode');
+}
+
+export function exitUpdateMode(): AxiosPromise<void> {
+  return AXIOS.delete('/updateMode');
+}

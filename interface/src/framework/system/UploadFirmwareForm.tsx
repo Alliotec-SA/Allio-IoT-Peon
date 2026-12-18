@@ -6,6 +6,7 @@ import { FileUploadConfig } from '../../api/endpoints';
 
 import FirmwareFileUpload from './FirmwareFileUpload';
 import FirmwareRestartMonitor from './FirmwareRestartMonitor';
+import UpdateModePanel from './UpdateModePanel';
 
 const UploadFirmwareForm: FC = () => {
 
@@ -23,7 +24,10 @@ const UploadFirmwareForm: FC = () => {
         restarting ?
           <FirmwareRestartMonitor />
           :
-          <FirmwareFileUpload uploadFirmware={uploadFirmware.current} />
+          <>
+            <UpdateModePanel />
+            <FirmwareFileUpload uploadFirmware={uploadFirmware.current} />
+          </>
       }
     </SectionContent>
   );
