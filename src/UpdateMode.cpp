@@ -58,7 +58,8 @@ void UpdateMode::loop() {
 }
 
 void UpdateMode::handleStatus(AsyncWebServerRequest* request) {
-  AsyncJsonResponse* response = new AsyncJsonResponse(false, 64);
+  // Room for both members and their copied keys; at 64 bytes remaining_s was silently dropped.
+  AsyncJsonResponse* response = new AsyncJsonResponse(false, 128);
   JsonObject root = response->getRoot();
   root[F("active")] = _active;
   if (_active) {
