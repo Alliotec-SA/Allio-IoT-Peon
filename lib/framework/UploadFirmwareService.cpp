@@ -81,7 +81,7 @@ void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
         request->onDisconnect(UploadFirmwareService::handleEarlyDisconnect);
       } else {
         // failed to begin, send an error response
-        Update.printError(Serial);
+        Update.printError(SerialDebug);
         finish(FirmwareUploadEvent::FAILED, Update.getError());
         handleError(request, 500);
       }
@@ -95,7 +95,7 @@ void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
   if (!request->_tempObject) {
     _lastChunkMs = millis();
     if (Update.write(data, len) != len) {
-      Update.printError(Serial);
+      Update.printError(SerialDebug);
       finish(FirmwareUploadEvent::FAILED, Update.getError());
       handleError(request, 500);
       return;
@@ -107,7 +107,7 @@ void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
     }
     if (final) {
       if (!Update.end(true)) {
-        Update.printError(Serial);
+        Update.printError(SerialDebug);
         finish(FirmwareUploadEvent::FAILED, Update.getError());
         handleError(request, 500);
       } else {
