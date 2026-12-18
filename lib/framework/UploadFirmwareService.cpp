@@ -1,5 +1,13 @@
 #include <UploadFirmwareService.h>
 
+bool UploadFirmwareService::_uploading = false;
+bool UploadFirmwareService::_succeeded = false;
+unsigned long UploadFirmwareService::_lastChunkMs = 0;
+uint32_t UploadFirmwareService::_received = 0;
+uint32_t UploadFirmwareService::_expected = 0;
+uint32_t UploadFirmwareService::_nextProgress = 0;
+FirmwareUploadObserver UploadFirmwareService::_observer = nullptr;
+
 UploadFirmwareService::UploadFirmwareService(AsyncWebServer* server, SecurityManager* securityManager) :
     _securityManager(securityManager) {
   server->on(UPLOAD_FIRMWARE_PATH,
@@ -18,6 +26,40 @@ UploadFirmwareService::UploadFirmwareService(AsyncWebServer* server, SecurityMan
 #endif
 }
 
+void UploadFirmwareService::setObserver(FirmwareUploadObserver observer) {
+  _observer = observer;
+}
+
+bool UploadFirmwareService::uploadInProgress() {
+  return _uploading;
+}
+
+bool UploadFirmwareService::isUploading() {
+  if (_uploading && millis() - _lastChunkMs > FIRMWARE_UPLOAD_STALL_MS) {
+    if (_succeeded) {
+      // The new image is complete and verified but the client never hung up to trigger the
+      // restart: restarting is what installs it.
+      RestartService::restartNow();
+    }
+    finish(FirmwareUploadEvent::STALLED, 0);
+  }
+  return _uploading;
+}
+
+void UploadFirmwareService::notify(FirmwareUploadEvent event, uint8_t error) {
+  if (_observer) {
+    _observer(event, _received, _expected, error);
+  }
+}
+
+void UploadFirmwareService::finish(FirmwareUploadEvent event, uint8_t error) {
+  if (!_uploading) {
+    return;
+  }
+  _uploading = false;
+  notify(event, error);
+}
+
 void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
                                          const String& filename,
                                          size_t index,
@@ -27,12 +69,20 @@ void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
   if (!index) {
     Authentication authentication = _securityManager->authenticateRequest(request);
     if (AuthenticationPredicates::IS_ADMIN(authentication)) {
+      _uploading = true;
+      _succeeded = false;
+      _lastChunkMs = millis();
+      _received = 0;
+      _expected = request->contentLength();
+      _nextProgress = FIRMWARE_UPLOAD_PROGRESS_BYTES;
+      notify(FirmwareUploadEvent::STARTED, 0);
       if (Update.begin(request->contentLength())) {
         // success, let's make sure we end the update if the client hangs up
         request->onDisconnect(UploadFirmwareService::handleEarlyDisconnect);
       } else {
         // failed to begin, send an error response
         Update.printError(Serial);
+        finish(FirmwareUploadEvent::FAILED, Update.getError());
         handleError(request, 500);
       }
     } else {
@@ -43,14 +93,27 @@ void UploadFirmwareService::handleUpload(AsyncWebServerRequest* request,
 
   // if we haven't delt with an error, continue with the update
   if (!request->_tempObject) {
+    _lastChunkMs = millis();
     if (Update.write(data, len) != len) {
       Update.printError(Serial);
+      finish(FirmwareUploadEvent::FAILED, Update.getError());
       handleError(request, 500);
+      return;
+    }
+    _received += len;
+    if (_received >= _nextProgress) {
+      _nextProgress += FIRMWARE_UPLOAD_PROGRESS_BYTES;
+      notify(FirmwareUploadEvent::PROGRESS, 0);
     }
     if (final) {
       if (!Update.end(true)) {
         Update.printError(Serial);
+        finish(FirmwareUploadEvent::FAILED, Update.getError());
         handleError(request, 500);
+      } else {
+        // Stays "uploading" until the restart, so the application does not resume in between.
+        _succeeded = true;
+        notify(FirmwareUploadEvent::SUCCEEDED, 0);
       }
     }
   }
@@ -82,4 +145,5 @@ void UploadFirmwareService::handleEarlyDisconnect() {
 #elif defined(ESP8266)
   Update.end();
 #endif
+  finish(FirmwareUploadEvent::ABORTED, 0);
 }

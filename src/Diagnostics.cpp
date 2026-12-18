@@ -14,6 +14,10 @@
 /** RTC user memory block for the boot trail; RTC_ADDR (65) belongs to the wakeup cycle flag. */
 #define DIAGNOSTICS_RTC_BLOCK 96
 #define DIAGNOSTICS_RTC_MAGIC 0xD1A6B007UL
+/** RTC user memory block for the last firmware upload, right after the 16-byte boot trail. The core's
+ *  eboot command, which installs an uploaded image, lives at block 128. */
+#define DIAGNOSTICS_UPLOAD_RTC_BLOCK 100
+#define DIAGNOSTICS_UPLOAD_RTC_MAGIC 0xF1A60A7EUL
 /** An operation this long is logged as a STALL event, not just counted. */
 #define DIAGNOSTICS_STALL_EVENT_MS 10000UL
 #define DIAGNOSTICS_SLOW_LOOP_MS 1000UL
@@ -30,6 +34,52 @@ struct BootTrail {
   uint32_t opUptimeS;
   uint32_t bootCount;
 };
+
+struct UploadRecord {
+  uint32_t magic;
+  uint8_t event;
+  uint8_t error;
+  uint16_t bootCount;
+  uint32_t received;
+  uint32_t expected;
+};
+
+// Mirrors FirmwareUploadEvent in the framework's UploadFirmwareService.h.
+enum : uint8_t { UPLOAD_STARTED, UPLOAD_PROGRESS, UPLOAD_SUCCEEDED, UPLOAD_FAILED, UPLOAD_ABORTED, UPLOAD_STALLED };
+
+static const char* uploadResultName(uint8_t event) {
+  switch (event) {
+    case UPLOAD_STARTED:
+    case UPLOAD_PROGRESS: return "interrupted";  // no outcome recorded: the board restarted mid-upload
+    case UPLOAD_SUCCEEDED: return "ok";
+    case UPLOAD_FAILED: return "failed";
+    case UPLOAD_ABORTED: return "client_disconnected";
+    case UPLOAD_STALLED: return "stalled";
+  }
+  return "unknown";
+}
+
+/** Updater UPDATE_ERROR_* codes of the ESP8266 core. */
+static const char* updateErrorName(uint8_t error) {
+  switch (error) {
+    case 0: return "";
+    case 1: return "flash write failed";
+    case 2: return "flash erase failed";
+    case 3: return "flash read failed";
+    case 4: return "not enough space";
+    case 5: return "size mismatch";
+    case 6: return "stream read timeout";
+    case 7: return "MD5 check failed";
+    case 8: return "flash config mismatch";
+    case 9: return "new flash config mismatch";
+    case 10: return "not a firmware image (magic byte)";
+    case 11: return "bootstrap";
+    case 12: return "signature check failed";
+    case 13: return "no data";
+    case 14: return "out of memory";
+  }
+  return "unknown error";
+}
 
 Diagnostics diagnostics;
 
@@ -165,6 +215,42 @@ void Diagnostics::captureBootTrail() {
     _excVaddr = info->excvaddr;
   }
   writeTrail(OP_NONE);
+
+  UploadRecord upload = {};
+  system_rtc_mem_read(DIAGNOSTICS_UPLOAD_RTC_BLOCK, &upload, sizeof(upload));
+  _uploadValid = upload.magic == DIAGNOSTICS_UPLOAD_RTC_MAGIC && upload.event <= UPLOAD_STALLED;
+  if (_uploadValid) {
+    _uploadEvent = upload.event;
+    _uploadError = upload.error;
+    _uploadBootCount = upload.bootCount;
+    _uploadReceived = upload.received;
+    _uploadExpected = upload.expected;
+  }
+}
+
+void Diagnostics::recordFirmwareUpload(uint8_t event, uint32_t received, uint32_t expected, uint8_t error) {
+  _uploadValid = true;
+  _uploadEvent = event;
+  _uploadError = error;
+  _uploadBootCount = static_cast<uint16_t>(_bootCount);
+  _uploadReceived = received;
+  _uploadExpected = expected;
+  UploadRecord upload = {DIAGNOSTICS_UPLOAD_RTC_MAGIC, event, error, _uploadBootCount, received, expected};
+  system_rtc_mem_write(DIAGNOSTICS_UPLOAD_RTC_BLOCK, &upload, sizeof(upload));
+  if (event == UPLOAD_PROGRESS) {
+    return;
+  }
+  char detail[DIAGNOSTICS_DETAIL_LEN];
+  if (event == UPLOAD_STARTED) {
+    snprintf(detail, sizeof(detail), "started, %lu bytes", (unsigned long)expected);
+  } else if (event == UPLOAD_FAILED) {
+    snprintf(detail, sizeof(detail), "failed at %lu/%lu: %s", (unsigned long)received, (unsigned long)expected,
+             updateErrorName(error));
+  } else {
+    snprintf(detail, sizeof(detail), "%s at %lu/%lu", uploadResultName(event), (unsigned long)received,
+             (unsigned long)expected);
+  }
+  addEvent(EV_FIRMWARE_UPLOAD, detail);
 }
 
 void Diagnostics::writeTrail(uint8_t op) {
@@ -527,6 +613,7 @@ const char* Diagnostics::eventName(EventType type) {
     case EV_ELECTRIFIER: return "ELECTRIFIER";
     case EV_PULSE_PROBE: return "PULSE_PROBE";
     case EV_STALL: return "STALL";
+    case EV_FIRMWARE_UPLOAD: return "FIRMWARE_UPLOAD";
   }
   return "UNKNOWN";
 }
@@ -638,6 +725,17 @@ void Diagnostics::handleRequest(AsyncWebServerRequest* request) {
   }
   boot[F("heartbeat")] = _bootHeartbeat;
   boot[F("setup_ms")] = _setupMs;
+
+  if (_uploadValid) {
+    JsonObject upload = root.createNestedObject(F("firmware_upload"));
+    upload[F("result")] = uploadResultName(_uploadEvent);
+    upload[F("received")] = _uploadReceived;
+    upload[F("expected")] = _uploadExpected;
+    if (_uploadEvent == UPLOAD_FAILED) {
+      upload[F("error")] = updateErrorName(_uploadError);
+    }
+    upload[F("boots_ago")] = static_cast<uint16_t>(static_cast<uint16_t>(_bootCount) - _uploadBootCount);
+  }
 
   // Operations that block the loop: how often, the longest and the total time spent in each.
   JsonArray ops = root.createNestedArray(F("ops"));

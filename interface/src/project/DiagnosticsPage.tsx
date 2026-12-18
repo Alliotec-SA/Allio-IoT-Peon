@@ -105,6 +105,17 @@ const buildHints = (d: Diagnostics): string[] => {
   if (d.lorawan.last_reset_fixed) {
     hints.push(`After the last reset the module's configuration differed from the saved one and was rewritten: ${d.lorawan.last_reset_fixed}.`);
   }
+  const upload = d.firmware_upload;
+  if (upload && upload.result !== 'ok') {
+    const reasons: Record<string, string> = {
+      failed: `the device refused it (${upload.error})`,
+      client_disconnected: 'the browser connection dropped',
+      stalled: 'nothing arrived for 2 minutes',
+      interrupted: 'the device restarted in the middle of it',
+    };
+    hints.push(`The last firmware upload did not complete: ${reasons[upload.result] ?? upload.result}, `
+      + `after ${upload.received} of ${upload.expected} bytes. The previous firmware kept running.`);
+  }
   const boot = d.boot;
   if (boot && [1, 2, 3].includes(boot.reset_code)) {
     hints.push(`The previous run ended in a ${boot.reset_code === 2 ? 'crash (exception)' : 'watchdog reset'}`
@@ -348,6 +359,17 @@ const DiagnosticsPage: FC = () => {
                   { label: 'Config check: rewritten', value: data.boot.lora_sync_fixed || '-' },
                   { label: 'Boot heartbeat', value: data.boot.heartbeat === -1 ? 'skipped' : data.boot.heartbeat ? 'sent' : 'FAILED' },
                   { label: 'Setup duration', value: `${(data.boot.setup_ms / 1000).toFixed(1)} s` },
+                ]} />
+              </>
+            )}
+
+            {data.firmware_upload && (
+              <>
+                <Typography variant="subtitle1" mt={2}>Last firmware upload</Typography>
+                <KeyValueTable rows={[
+                  { label: 'Result', value: data.firmware_upload.result + (data.firmware_upload.error ? `: ${data.firmware_upload.error}` : '') },
+                  { label: 'Bytes received', value: `${data.firmware_upload.received} of ${data.firmware_upload.expected}` },
+                  { label: 'When', value: data.firmware_upload.boots_ago === 0 ? 'this run' : `${data.firmware_upload.boots_ago} boot(s) ago` },
                 ]} />
               </>
             )}

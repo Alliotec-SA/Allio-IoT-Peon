@@ -46,6 +46,7 @@ class Diagnostics {
     EV_ELECTRIFIER,
     EV_PULSE_PROBE,
     EV_STALL,
+    EV_FIRMWARE_UPLOAD,
   };
 
   /** Operations setup() and loop() can block in for seconds. The one in flight is mirrored into RTC
@@ -89,6 +90,10 @@ class Diagnostics {
   /** @param result 1 sent, 0 failed, -1 skipped (LoRaWAN disabled). */
   void recordBootHeartbeat(int8_t result);
   void recordSetupDone();
+  /** Firmware upload outcome, kept in RTC memory so it survives the restart into the new firmware
+   *  and a crash in the middle of the upload. Called from the network context: no allocation.
+   *  @param event a FirmwareUploadEvent value; @param error an Updater UPDATE_ERROR_* code. */
+  void recordFirmwareUpload(uint8_t event, uint32_t received, uint32_t expected, uint8_t error);
   void opBegin(Op op);
   void opEnd();
   /** Once per loop() pass. @param busy a reading is running, so the heap is not sampled then. */
@@ -243,6 +248,14 @@ class Diagnostics {
   char _bootSyncMismatches[64] = {0};
   int8_t _bootHeartbeat = -1;
   uint32_t _setupMs = 0;
+
+  // Last firmware upload, from RTC memory
+  bool _uploadValid = false;
+  uint8_t _uploadEvent = 0;
+  uint8_t _uploadError = 0;
+  uint16_t _uploadBootCount = 0;
+  uint32_t _uploadReceived = 0;
+  uint32_t _uploadExpected = 0;
 
   // Blocking operations and loop timing
   struct OpStats {

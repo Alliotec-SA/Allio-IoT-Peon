@@ -7,6 +7,7 @@
 #include <DeviceLoRaWanSettingsService.h>
 #include "CycleAnalyzer.h"
 #include "LoraWan.h"
+#include <UploadFirmwareService.h>
 #include "ReadSecuenceService.h"
 #include "SoftTimer.h"
 #include "Diagnostics.h"
@@ -211,7 +212,11 @@ void setup() {
   serviceAccess.begin(&server, esp8266React.getSecurityManager());
   diagnostics.begin(&server, esp8266React.getSecurityManager());
   diagnostics.setCycleReporter(reportCycleState);
-  diagnostics.setBusyCheck([]() { return analyzer.isAnalyzerRunning(); });
+  // While a firmware upload runs the report is refused too: it needs about 9 KB of RAM at once.
+  diagnostics.setBusyCheck([]() { return analyzer.isAnalyzerRunning() || UploadFirmwareService::uploadInProgress(); });
+  UploadFirmwareService::setObserver([](FirmwareUploadEvent event, uint32_t received, uint32_t expected, uint8_t error) {
+    diagnostics.recordFirmwareUpload(static_cast<uint8_t>(event), received, expected, error);
+  });
   diagnostics.recordBoot(ESP.getResetReason().c_str());
   diagnostics.recordBootRak(atCommandTries, atCommandSuccess, atFirstByte);
   
@@ -314,6 +319,15 @@ void setup() {
 void loop() {
   diagnostics.loopTick(analyzer.isAnalyzerRunning());
   esp8266React.loop();
+
+  // Firmware upload in progress: pause everything else (readings, LoRaWAN, HTTP polling and sends,
+  // settings sync, deep sleep) so the upload has the RAM and the network to itself. An HTTPS poll
+  // alone takes 10-12 KB, and a deep sleep would cut the upload. Resumes on its own when the
+  // upload fails, the client hangs up or nothing arrives for FIRMWARE_UPLOAD_STALL_MS; a reading
+  // caught in the middle just times out and is retried.
+  if (UploadFirmwareService::isUploading()) {
+    return;
+  }
   if(deviceLoRaWanSettingsService.hasNewData()){
     SerialDebug.println("LoRaWAN settings changed, syncing module");
     diagnostics.opBegin(Diagnostics::OP_SETTINGS_SYNC);

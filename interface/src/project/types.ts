@@ -90,6 +90,13 @@ export interface Diagnostics {
     max_loop_at_s?: number;
     slow_loops?: number;
   };
+  firmware_upload?: {
+    result: 'ok' | 'failed' | 'client_disconnected' | 'stalled' | 'interrupted' | 'unknown';
+    received: number;
+    expected: number;
+    error?: string;
+    boots_ago: number;
+  };
   boot?: {
     boot_count: number;
     reset_code: number;
